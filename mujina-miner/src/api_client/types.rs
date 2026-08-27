@@ -8,9 +8,10 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::types::Temperature;
-
 /// Full miner telemetry snapshot.
+///
+/// Boards live in the systree, and the API serves them at their own
+/// paths.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, ToSchema)]
 pub struct MinerTelemetry {
     pub uptime_secs: u64,
@@ -18,60 +19,7 @@ pub struct MinerTelemetry {
     pub hashrate: u64,
     pub shares_submitted: u64,
     pub paused: bool,
-    pub boards: Vec<BoardTelemetry>,
     pub sources: Vec<SourceTelemetry>,
-}
-
-/// Board telemetry snapshot.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, ToSchema)]
-pub struct BoardTelemetry {
-    /// URL-friendly identifier (e.g. "bitaxe-e2f56f9b").
-    pub name: String,
-    pub model: String,
-    pub serial: Option<String>,
-    pub fans: Vec<Fan>,
-    pub temperatures: Vec<TemperatureSensor>,
-    pub powers: Vec<PowerMeasurement>,
-    pub threads: Vec<ThreadTelemetry>,
-}
-
-/// Fan status.
-#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
-pub struct Fan {
-    pub name: String,
-    /// Measured RPM, or null if the tachometer read failed.
-    pub rpm: Option<u32>,
-    /// Measured duty cycle, or null if the read failed.
-    pub percent: Option<u8>,
-    /// Target duty cycle, or null if the fan is in automatic mode.
-    pub target_percent: Option<u8>,
-}
-
-/// Temperature sensor reading.
-#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
-pub struct TemperatureSensor {
-    pub name: String,
-    #[serde(rename = "temperature_c")]
-    #[schema(value_type = Option<f32>)]
-    pub temperature: Option<Temperature>,
-}
-
-/// Voltage, current, and power from a single measurement point.
-#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
-pub struct PowerMeasurement {
-    pub name: String,
-    pub voltage_v: Option<f32>,
-    pub current_a: Option<f32>,
-    pub power_w: Option<f32>,
-}
-
-/// Per-thread telemetry.
-#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
-pub struct ThreadTelemetry {
-    pub name: String,
-    /// Hashrate in hashes per second.
-    pub hashrate: u64,
-    pub is_active: bool,
 }
 
 /// Writable fields for `PATCH /api/v0/miner`.
@@ -83,13 +31,6 @@ pub struct ThreadTelemetry {
 pub struct MinerPatchRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
-}
-
-/// Request body for setting a fan's target duty cycle.
-#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
-pub struct SetFanTargetRequest {
-    /// Target duty cycle percentage (0--100), or null for automatic control.
-    pub target_percent: Option<u8>,
 }
 
 /// Job source telemetry.

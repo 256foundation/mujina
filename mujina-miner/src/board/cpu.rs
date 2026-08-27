@@ -4,11 +4,9 @@
 //! See [`CpuMinerConfig`] for environment variable configuration.
 
 use anyhow::{Result, anyhow};
-use tokio::sync::watch;
 
 use super::{BackplaneConnector, BoardAttributes, BoardInfo, BoardModel, VirtualBoardDescriptor};
 use crate::{
-    api_client::types::BoardTelemetry,
     asic::hash_thread::HashThread,
     cpu_miner::{CpuHashThread, CpuMinerConfig, CpuThreadAttributes},
     systree::Cursor,
@@ -39,8 +37,6 @@ async fn create_cpu_board(boards: Cursor) -> Result<BackplaneConnector> {
     let config = CpuMinerConfig::from_env()
         .ok_or_else(|| anyhow!("cpu miner not configured (MUJINA_CPUMINER_THREADS not set)"))?;
 
-    let board_name = format!("cpu-{}", config.thread_count);
-
     let (attrs, claim) = BoardAttributes::attach(&boards, MODEL, SERIAL);
 
     let info = BoardInfo {
@@ -48,14 +44,6 @@ async fn create_cpu_board(boards: Cursor) -> Result<BackplaneConnector> {
         key: attrs.key().into(),
         serial_number: Some(SERIAL.into()),
     };
-
-    let initial_state = BoardTelemetry {
-        name: board_name.clone(),
-        model: info.model.clone(),
-        serial: info.serial_number.clone(),
-        ..Default::default()
-    };
-    let (_telemetry_tx, telemetry_rx) = watch::channel(initial_state);
 
     let sys_threads = attrs.cursor().child("threads");
     let threads: Vec<Box<dyn HashThread>> = (0..config.thread_count)
@@ -73,7 +61,6 @@ async fn create_cpu_board(boards: Cursor) -> Result<BackplaneConnector> {
         info,
         claim,
         threads,
-        telemetry_rx,
         shutdown: None,
     })
 }
