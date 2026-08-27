@@ -7,7 +7,7 @@ use std::env;
 use std::sync::Arc;
 
 use tokio::signal::unix::{self, SignalKind};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::api_client::types::MinerTelemetry;
@@ -15,6 +15,7 @@ use crate::tracing::prelude::*;
 use crate::{
     api::{self, ApiConfig, commands::SchedulerCommand},
     backplane::Backplane,
+    config::{Configuration, Location},
     cpu_miner::CpuMinerConfig,
     job_source::{
         SourceCommand, SourceEvent,
@@ -24,7 +25,7 @@ use crate::{
     },
     scheduler::{self, SourceRegistration, ThreadRegistration},
     stratum_v1::{PoolConfig as StratumPoolConfig, TcpConnector},
-    systree::{Tree, Unconfigured},
+    systree::Tree,
     transport::{CpuDeviceInfo, Device, TransportEvent, UsbTransport, cpu as cpu_transport},
 };
 
@@ -45,6 +46,12 @@ impl Daemon {
 
     /// Run the daemon until shutdown is requested.
     pub async fn run(self) -> anyhow::Result<()> {
+        // The layers a setting's value comes from, read before
+        // anything else starts. A file the daemon cannot use ends the
+        // run here, and the first board to attach resolves against a
+        // full stack.
+        let configuration = Configuration::load(Location::discover())?;
+
         // Create channels for component communication. Each transport gets its
         // own event channel; the backplane waits for one enumeration completion
         // per channel.
@@ -95,9 +102,15 @@ impl Daemon {
         // registrations here, the API server collects and serves them.
         let (board_reg_tx, board_reg_rx) = mpsc::channel(10);
 
-        // The tree of every value the miner reports. Boards attach
-        // their own nodes under it as they are found.
-        let systree = Tree::new(Arc::new(Unconfigured));
+        self.tracker
+            .spawn(configuration.clone().save_until(self.shutdown.clone()));
+
+        // The tree of all values in the miner. Boards attach
+        // their own attributes under it as they are found.
+        let systree = Tree::new(configuration.clone());
+
+        // Notified once boards present at startup have started.
+        let enumerated = Arc::new(Notify::new());
 
         // Create and start backplane
         let backplane = Backplane::new(
@@ -105,7 +118,11 @@ impl Daemon {
             thread_tx,
             board_reg_tx,
             systree.root().collection("boards"),
-        );
+        )
+        .when_enumerated({
+            let enumerated = enumerated.clone();
+            move || enumerated.notify_one()
+        });
         self.tracker.spawn(backplane.run(self.shutdown.clone()));
 
         // Create job source (Stratum v1 or Dummy)
@@ -282,15 +299,37 @@ impl Daemon {
         // Install signal handlers
         let mut sigint = unix::signal(SignalKind::interrupt())?;
         let mut sigterm = unix::signal(SignalKind::terminate())?;
+        let mut sighup = unix::signal(SignalKind::hangup())?;
 
-        // Wait for shutdown signal
-        tokio::select! {
-            _ = sigint.recv() => {
-                info!("Received SIGINT.");
-            },
-            _ = sigterm.recv() => {
-                info!("Received SIGTERM.");
-            },
+        // Wait for a shutdown signal, rereading the configuration
+        // files whenever asked. MIP-0001 UR10 asks for an explicit
+        // reload rather than a file watch.
+        loop {
+            tokio::select! {
+                _ = sigint.recv() => {
+                    info!("Received SIGINT.");
+                    break;
+                },
+                _ = sigterm.recv() => {
+                    info!("Received SIGTERM.");
+                    break;
+                },
+                _ = enumerated.notified() => {
+                    // Report unused configuration entries only after
+                    // startup boards and all daemon components have
+                    // attached.
+                    configuration.report_unused(&systree);
+                },
+                _ = sighup.recv() => {
+                    info!("Received SIGHUP.");
+                    if let Err(e) = configuration.reload(&systree) {
+                        error!(
+                            error = %format!("{e:#}"),
+                            "Reload failed. The configuration stays as it was."
+                        );
+                    }
+                },
+            }
         }
 
         // Initiate shutdown

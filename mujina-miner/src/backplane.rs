@@ -62,6 +62,8 @@ pub struct Backplane {
     board_reg_tx: mpsc::Sender<BoardRegistration>,
     /// Systree cursor on the collection of boards.
     sys_boards: Cursor,
+    /// Callback run once startup devices have been handled.
+    enumerated: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Backplane {
@@ -80,7 +82,15 @@ impl Backplane {
             scheduler_tx,
             board_reg_tx,
             sys_boards,
+            enumerated: None,
         }
+    }
+
+    /// Sets a callback to run after initial enumeration completes and
+    /// startup boards have started.
+    pub fn when_enumerated(mut self, run: impl FnOnce() + Send + 'static) -> Self {
+        self.enumerated = Some(Box::new(run));
+        self
     }
 
     /// Runs the backplane until shutdown is requested, then stops all
@@ -220,6 +230,10 @@ impl Backplane {
     /// done. Sent on the thread channel, after every starting thread, so FIFO
     /// ordering guarantees the scheduler has registered them all first.
     async fn send_enumeration_complete(&mut self) {
+        if let Some(run) = self.enumerated.take() {
+            run();
+        }
+
         if self
             .scheduler_tx
             .send(ThreadRegistration::InitialEnumerationComplete)
@@ -422,6 +436,47 @@ mod tests {
             stopped.load(Ordering::SeqCst),
             "board not stopped on shutdown"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hook_runs_once_each_transport_has_enumerated() {
+        let (first_tx, first_rx) = mpsc::channel(1);
+        let (second_tx, second_rx) = mpsc::channel(1);
+        let (scheduler_tx, _scheduler_rx) = mpsc::channel(10);
+        let (board_reg_tx, _board_reg_rx) = mpsc::channel(10);
+        let enumerated = Arc::new(AtomicBool::new(false));
+        let backplane = Backplane::new(
+            vec![first_rx, second_rx],
+            scheduler_tx,
+            board_reg_tx,
+            test_boards(),
+        )
+        .when_enumerated({
+            let enumerated = enumerated.clone();
+            move || enumerated.store(true, Ordering::SeqCst)
+        });
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(backplane.run(shutdown.clone()));
+
+        first_tx
+            .send(TransportEvent::InitialEnumerationComplete)
+            .await
+            .unwrap();
+        time::sleep(Duration::from_secs(1)).await;
+        let after_one = enumerated.load(Ordering::SeqCst);
+        second_tx
+            .send(TransportEvent::InitialEnumerationComplete)
+            .await
+            .unwrap();
+        time::sleep(Duration::from_secs(1)).await;
+
+        assert!(
+            !after_one,
+            "the hook ran with one transport still enumerating"
+        );
+        assert!(enumerated.load(Ordering::SeqCst));
+        shutdown.cancel();
+        run.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
