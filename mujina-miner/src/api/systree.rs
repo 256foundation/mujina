@@ -4,10 +4,9 @@
 //! Pointer into the tree, so one mechanism serves a single
 //! attribute, a whole board, or the entire miner.
 //!
-//! The documents the earlier API serves, `/miner`, `/boards`, and
-//! `/sources`, still answer at their own URLs. They are more
-//! specific routes, so they shadow the tree at those three paths
-//! until they retire.
+//! The documents the earlier API serves, `/miner` and `/sources`,
+//! still answer at their own URLs. They are more specific routes,
+//! so they shadow the tree at those two paths until they retire.
 
 use axum::{
     Json,

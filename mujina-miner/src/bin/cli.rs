@@ -83,11 +83,25 @@ async fn cmd_status() -> Result<()> {
         }
     }
 
-    if !state.boards.is_empty() {
-        println!("Boards:");
-        for board in &state.boards {
-            println!("  - {}", board.model);
-        }
+    print_boards(&client).await?;
+
+    Ok(())
+}
+
+/// Prints each board in the systree with its model and status.
+async fn print_boards(client: &api_client::Client) -> Result<()> {
+    let boards: serde_json::Value = client.get_json("boards").await?;
+    let boards = boards.as_object().filter(|boards| !boards.is_empty());
+    let Some(boards) = boards else {
+        println!("Boards: (none)");
+        return Ok(());
+    };
+
+    println!("Boards:");
+    for (key, board) in boards {
+        let model = board["model"].as_str().unwrap_or("unknown model");
+        let status = board["status"].as_str().unwrap_or("unknown");
+        println!("  - {key} ({model}, {status})");
     }
 
     Ok(())

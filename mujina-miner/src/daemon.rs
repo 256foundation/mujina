@@ -90,10 +90,6 @@ impl Daemon {
             transport_rxs.push(cpu_rx);
         }
 
-        // Board registration channel: backplane forwards board
-        // registrations here, the API server collects and serves them.
-        let (board_reg_tx, board_reg_rx) = mpsc::channel(10);
-
         self.tracker
             .spawn(configuration.clone().save_until(self.shutdown.clone()));
 
@@ -108,7 +104,6 @@ impl Daemon {
         let backplane = Backplane::new(
             transport_rxs,
             thread_tx,
-            board_reg_tx,
             systree.root().collection("boards"),
         )
         .when_enumerated({
@@ -275,7 +270,6 @@ impl Daemon {
                     config,
                     shutdown,
                     miner_telemetry_rx,
-                    board_reg_rx,
                     scheduler_cmd_tx,
                     systree,
                     configuration,
