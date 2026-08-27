@@ -30,12 +30,14 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use bitcoin::block::Header as BlockHeader;
 use bitcoin::hashes::Hash;
+use tokio::sync::watch;
 
+use super::attributes::DEFAULT_DUTY;
 use crate::{
-    asic::hash_thread::{HashTask, HashThreadStatus, Share},
+    asic::hash_thread::{HashTask, HashThreadStatus, Share, ThreadAttributes},
     job_source::MerkleRootKind,
     tracing::prelude::*,
-    types::HashRate,
+    types::{HashRate, Ratio},
 };
 
 /// Commands sent to the mining thread.
@@ -63,9 +65,8 @@ pub enum MinerCommand {
 }
 
 struct LoopConfig {
-    duty_percent: u8,
     start_nonce: u32,
-    cycle_ms: u64,
+    cycle: Duration,
     ntime_tick: Duration,
 }
 
@@ -125,36 +126,37 @@ impl LoopState {
 /// * `thread_name` - Name for logging
 /// * `cmd_rx` - Channel for receiving commands
 /// * `status` - Shared status for queries
-/// * `duty_percent` - Target CPU duty cycle (1-100)
+/// * `duty` - The share of each second to spend hashing, read afresh
+///   each cycle so a client's change takes effect at once
+/// * `attrs` - The thread's attributes, where it publishes its rate
 /// * `start_nonce` - Initial nonce value for each new task
 /// * `shutdown` - Atomic flag for graceful shutdown
 pub fn run_mining_loop(
     thread_name: String,
     cmd_rx: mpsc::Receiver<MinerCommand>,
     status: Arc<RwLock<HashThreadStatus>>,
-    duty_percent: u8,
+    duty: watch::Receiver<Option<Ratio>>,
+    attrs: ThreadAttributes,
     start_nonce: u32,
     shutdown: Arc<AtomicBool>,
 ) {
     let config = LoopConfig {
-        duty_percent,
         start_nonce,
-        cycle_ms: 1000,
+        cycle: Duration::from_secs(1),
         ntime_tick: Duration::from_secs(1),
     };
-    run_mining_loop_with_config(thread_name, cmd_rx, status, config, shutdown);
+    run_mining_loop_with_config(thread_name, cmd_rx, status, duty, attrs, config, shutdown);
 }
 
 fn run_mining_loop_with_config(
     thread_name: String,
     cmd_rx: mpsc::Receiver<MinerCommand>,
     status: Arc<RwLock<HashThreadStatus>>,
+    mut duty: watch::Receiver<Option<Ratio>>,
+    attrs: ThreadAttributes,
     config: LoopConfig,
     shutdown: Arc<AtomicBool>,
 ) {
-    // Calculate duty cycle timing
-    let work_ms = (config.cycle_ms as f64 * config.duty_percent as f64 / 100.0) as u64;
-
     let mut state = LoopState::new(config.start_nonce);
     let mut hashes_computed: u64 = 0;
     let mut last_hashrate_update = Instant::now();
@@ -181,12 +183,14 @@ fn run_mining_loop_with_config(
         // Mine if we have a task
         if state.current_task.is_some() {
             let cycle_start = Instant::now();
+            let work = working_span(*duty.borrow_and_update(), config.cycle);
 
-            // Hash for work_ms milliseconds, checking time only every 10000 hashes
+            // Hash for the working span, checking the time once per
+            // 10000 hashes
             loop {
                 // Check elapsed time and other conditions every 10000 hashes
                 if hashes_computed.is_multiple_of(10000) {
-                    if cycle_start.elapsed() >= Duration::from_millis(work_ms) {
+                    if cycle_start.elapsed() >= work {
                         break;
                     }
                     if shutdown.load(Ordering::Relaxed) {
@@ -224,10 +228,9 @@ fn run_mining_loop_with_config(
             }
 
             // Sleep for remainder of cycle (utilization control)
-            let elapsed = cycle_start.elapsed().as_millis() as u64;
-            let sleep_ms = config.cycle_ms.saturating_sub(elapsed);
-            if sleep_ms > 0 {
-                std::thread::sleep(Duration::from_millis(sleep_ms));
+            let rest = config.cycle.saturating_sub(cycle_start.elapsed());
+            if !rest.is_zero() {
+                std::thread::sleep(rest);
             }
 
             // Roll ntime every second
@@ -256,6 +259,7 @@ fn run_mining_loop_with_config(
                     s.hashrate = hashrate;
                     s.chip_shares_found = state.shares_found;
                 }
+                attrs.write().set(&attrs.hashrate, hashrate);
 
                 hashes_computed = 0;
                 last_hashrate_update = Instant::now();
@@ -265,6 +269,14 @@ fn run_mining_loop_with_config(
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// Returns how long of a cycle to spend hashing.
+///
+/// An unset duty means the daemon decides, which is
+/// [`DEFAULT_DUTY`].
+fn working_span(duty: Option<Ratio>, cycle: Duration) -> Duration {
+    cycle.mul_f32(duty.unwrap_or(DEFAULT_DUTY).factor())
 }
 
 /// Measure this CPU's peak single-thread hashrate.
@@ -354,11 +366,54 @@ fn update_status(status: &Arc<RwLock<HashThreadStatus>>, is_active: bool, shares
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Configuration, Location};
+    use crate::cpu_miner::{CpuThreadAttributes, DEFAULT_DUTY};
     use crate::job_source::{GeneralPurposeBits, JobTemplate, MerkleRootKind, VersionTemplate};
+    use crate::systree::{Tree, WriteError};
     use bitcoin::hashes::Hash;
     use bitcoin::pow::Target;
+    use serde_json::{Value, json};
     use std::sync::Arc;
     use tokio::sync::mpsc as tokio_mpsc;
+
+    /// The cycle the tests measure a working span in.
+    const CYCLE: Duration = Duration::from_secs(1);
+
+    /// A CPU thread's attributes in a tree over the daemon's own
+    /// layers.
+    struct Thread {
+        configuration: Arc<Configuration>,
+        tree: Arc<Tree>,
+        attrs: CpuThreadAttributes,
+    }
+
+    impl Thread {
+        fn attach() -> Self {
+            let configuration =
+                Configuration::load(Location::Defaults).expect("defaults need no file");
+            let tree = Tree::new(configuration.clone());
+            let attrs = CpuThreadAttributes::attach(&tree.root().child("threads").child("0"));
+            Self {
+                configuration,
+                tree,
+                attrs,
+            }
+        }
+
+        /// Writes the duty as a client's PUT does.
+        fn put_duty(&self, percent: Value) -> Result<(), Vec<WriteError>> {
+            let selector = "/threads/0/target_duty_percent"
+                .parse()
+                .expect("a valid selector");
+            self.configuration
+                .store(&self.tree, vec![(selector, percent)])
+        }
+
+        /// How much of each cycle the mining loop spends hashing.
+        fn working_span(&self) -> Duration {
+            working_span(self.attrs.target_duty.get(), CYCLE)
+        }
+    }
 
     /// Create a test task with a very easy target (high difficulty threshold).
     fn make_test_task() -> HashTask {
@@ -510,24 +565,37 @@ mod tests {
 
     struct TestLoop {
         cmd_tx: mpsc::Sender<MinerCommand>,
+        _duty_tx: watch::Sender<Option<Ratio>>,
         shutdown: Arc<AtomicBool>,
         handle: std::thread::JoinHandle<()>,
     }
 
     impl TestLoop {
-        fn spawn(name: &str, config: LoopConfig) -> Self {
+        fn spawn(name: &str, duty: Ratio, config: LoopConfig) -> Self {
             let (cmd_tx, cmd_rx) = mpsc::channel();
+            let (duty_tx, duty_rx) = watch::channel(Some(duty));
+            let tree = crate::systree::Tree::new(Arc::new(crate::systree::Unconfigured));
+            let attrs = ThreadAttributes::attach(&tree.root());
             let status = Arc::new(RwLock::new(HashThreadStatus::default()));
             let shutdown = Arc::new(AtomicBool::new(false));
             let shutdown_clone = Arc::clone(&shutdown);
             let thread_name = name.to_string();
 
             let handle = std::thread::spawn(move || {
-                run_mining_loop_with_config(thread_name, cmd_rx, status, config, shutdown_clone);
+                run_mining_loop_with_config(
+                    thread_name,
+                    cmd_rx,
+                    status,
+                    duty_rx,
+                    attrs,
+                    config,
+                    shutdown_clone,
+                );
             });
 
             Self {
                 cmd_tx,
+                _duty_tx: duty_tx,
                 shutdown,
                 handle,
             }
@@ -560,10 +628,10 @@ mod tests {
     fn mid_cycle_replace_task_keeps_initial_ntime() {
         let miner = TestLoop::spawn(
             "test-mid-cycle",
+            Ratio::from_percent(100.0),
             LoopConfig {
-                duty_percent: 100,
                 start_nonce: 0,
-                cycle_ms: 500,
+                cycle: Duration::from_millis(500),
                 ntime_tick: Duration::from_millis(50),
             },
         );
@@ -592,10 +660,10 @@ mod tests {
     fn task_after_idle_does_not_roll_ntime_on_first_cycle() {
         let miner = TestLoop::spawn(
             "test-after-idle",
+            Ratio::from_percent(100.0),
             LoopConfig {
-                duty_percent: 100,
                 start_nonce: 0,
-                cycle_ms: 20,
+                cycle: Duration::from_millis(20),
                 ntime_tick: Duration::from_millis(300),
             },
         );
@@ -633,10 +701,10 @@ mod tests {
 
         let miner = TestLoop::spawn(
             "test-start-nonce",
+            Ratio::from_percent(100.0),
             LoopConfig {
-                duty_percent: 100,
                 start_nonce: block_881423::NONCE - 16,
-                cycle_ms: 1000,
+                cycle: Duration::from_secs(1),
                 ntime_tick: Duration::from_secs(1),
             },
         );
@@ -656,5 +724,47 @@ mod tests {
         assert_eq!(share.ntime, block_881423::TIME);
         assert_eq!(share.version, *block_881423::VERSION);
         assert_eq!(share.hash, *block_881423::BLOCK_HASH);
+    }
+
+    #[test]
+    fn a_client_duty_sets_the_working_span() {
+        let thread = Thread::attach();
+
+        thread.put_duty(json!(25)).expect("a duty in range");
+        assert_eq!(thread.working_span(), CYCLE / 4);
+
+        thread.put_duty(json!(100)).expect("a duty in range");
+        assert_eq!(thread.working_span(), CYCLE);
+    }
+
+    #[test]
+    fn an_unset_duty_works_as_the_default_duty() {
+        let unset = Thread::attach();
+        let default = Thread::attach();
+        default
+            .put_duty(json!(DEFAULT_DUTY.percent()))
+            .expect("a duty in range");
+
+        assert_eq!(unset.working_span(), default.working_span());
+        assert!(
+            unset.working_span() < CYCLE,
+            "an unset duty hashes flat out"
+        );
+    }
+
+    #[test]
+    fn a_duty_outside_one_to_a_hundred_percent_is_refused() {
+        let thread = Thread::attach();
+
+        for percent in [json!(0), json!(0.5), json!(100.5), json!(-25)] {
+            assert!(
+                thread.put_duty(percent.clone()).is_err(),
+                "{percent} was taken"
+            );
+        }
+        assert_eq!(thread.attrs.target_duty.get(), None);
+
+        thread.put_duty(json!(1)).expect("the narrowest duty");
+        thread.put_duty(json!(100)).expect("the widest duty");
     }
 }
