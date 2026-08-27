@@ -35,8 +35,9 @@ use crate::{
         tmp451::Tmp451,
         tmp1075::Tmp1075,
     },
-    systree::Cursor,
+    systree::{Cursor, Report, WriteGuard},
     transport::UsbDeviceInfo,
+    types::Temperature,
 };
 
 /// Board model reported by the emberOne/00.
@@ -139,11 +140,12 @@ async fn create_from_usb(device: UsbDeviceInfo, boards: Cursor) -> Result<Backpl
         .await
         .context("TMP451 remote offset failed")?;
 
-    let (attrs, claim) = BoardAttributes::attach_usb(&boards, MODEL, &device);
+    let (board, claim) = BoardAttributes::attach_usb(&boards, MODEL, &device);
+    let attrs = EmberOne00Attributes::attach(board.clone());
 
     let info = BoardInfo {
         model: MODEL.name.to_string(),
-        key: attrs.key().to_string(),
+        key: board.key().to_string(),
         serial_number: device.serial_number.clone(),
     };
 
@@ -164,9 +166,9 @@ async fn create_from_usb(device: UsbDeviceInfo, boards: Cursor) -> Result<Backpl
     let (telemetry_tx, telemetry_rx) = watch::channel(initial_telemetry);
 
     let cancel = CancellationToken::new();
-    let monitor_task = spawn_monitor(temp_left, temp_right, telemetry_tx, cancel.clone());
+    let monitor_task = spawn_monitor(temp_left, temp_right, attrs, telemetry_tx, cancel.clone());
 
-    let mut board = EmberOne00 {
+    let mut hardware = EmberOne00 {
         control,
         vddio_en,
         status_led,
@@ -175,7 +177,7 @@ async fn create_from_usb(device: UsbDeviceInfo, boards: Cursor) -> Result<Backpl
     };
 
     let shutdown = Box::pin(async move {
-        board.shutdown().await;
+        hardware.shutdown().await;
     });
 
     warn!("emberOne/00 hash threads not yet implemented");
@@ -189,10 +191,50 @@ async fn create_from_usb(device: UsbDeviceInfo, boards: Cursor) -> Result<Backpl
     })
 }
 
-/// Spawn a task that periodically reads sensors and publishes telemetry.
+/// Systree attributes owned by an emberOne/00 board.
+///
+/// It includes what each board owes and adds the three temperatures
+/// the board measures.
+struct EmberOne00Attributes {
+    board: BoardAttributes,
+
+    /// Temperature of the left PCB sensor.
+    pcb_left_temperature: Report<Option<Temperature>>,
+
+    /// Temperature of the right PCB sensor.
+    pcb_right_temperature: Report<Option<Temperature>>,
+
+    /// Temperature of chip 0's diode read via the right-side TMP451.
+    ///
+    /// Published under chip 0 alongside hash-thread chip metrics.
+    chip_0_temperature: Report<Option<Temperature>>,
+}
+
+impl EmberOne00Attributes {
+    /// Attaches emberOne/00-specific attributes under `board`'s cursor.
+    fn attach(board: BoardAttributes) -> Self {
+        let sys = board.cursor().clone();
+        let thread = sys.child("threads").child("0");
+
+        Self {
+            pcb_left_temperature: sys.report("pcb_left_temperature", None),
+            pcb_right_temperature: sys.report("pcb_right_temperature", None),
+            chip_0_temperature: thread.child("chips").child("0").report("temperature", None),
+            board,
+        }
+    }
+
+    /// Acquires a write guard on the systree.
+    fn write(&self) -> WriteGuard<'_> {
+        self.board.write()
+    }
+}
+
+/// Spawn a task that periodically reads the board's sensors.
 fn spawn_monitor(
     mut temp_left: Tmp1075<BitaxeRawI2c>,
     mut temp_right: Tmp451<BitaxeRawI2c>,
+    attrs: EmberOne00Attributes,
     telemetry_tx: watch::Sender<BoardTelemetry>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
@@ -226,7 +268,6 @@ fn spawn_monitor(
                 }
             };
 
-            // TODO: attribute to the chip's hash thread once implemented
             let t_chip0 = match temp_right.read_remote().await {
                 Ok(reading) => Some(reading.into()),
                 Err(e) => {
@@ -236,6 +277,15 @@ fn spawn_monitor(
                     None
                 }
             };
+
+            // Publish the whole pass under one guard, so a render
+            // never mixes this pass with the one before it.
+            {
+                let mut published = attrs.write();
+                published.set(&attrs.pcb_left_temperature, t_left);
+                published.set(&attrs.pcb_right_temperature, t_right);
+                published.set(&attrs.chip_0_temperature, t_chip0);
+            }
 
             telemetry_tx.send_modify(|t| {
                 t.temperatures = vec![
