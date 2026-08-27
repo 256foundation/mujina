@@ -37,8 +37,50 @@ use bitcoin::pow::Target;
 use tokio::sync::mpsc;
 
 use crate::job_source::{Extranonce, ExtranonceRange, JobTemplate};
+use crate::systree::{Cursor, MemberStatus, Report, WriteGuard};
 use crate::types::HashRate;
 use bitcoin::pow::Work;
+
+/// Common systree attributes reported by each hash thread.
+///
+/// Backend-specific attribute structs embed this struct and attach
+/// extra fields under the same cursor so all drivers publish the
+/// required baseline.
+#[derive(Clone)]
+pub struct ThreadAttributes {
+    sys: Cursor,
+
+    /// Whether the thread is present and operating.
+    pub status: Report<MemberStatus>,
+
+    /// Thread's known hashrate, not estimated from found shares.
+    ///
+    /// A chip-chain thread computes the rate from its clock and
+    /// topology. A CPU thread counts each hash directly, so its rate
+    /// is exact once it has run.
+    pub hashrate: Report<HashRate>,
+}
+
+impl ThreadAttributes {
+    /// Attaches the common thread attributes under a cursor.
+    pub fn attach(sys: &Cursor) -> Self {
+        Self {
+            status: sys.report("status", MemberStatus::Present),
+            hashrate: sys.report("hashes", HashRate::default()),
+            sys: sys.clone(),
+        }
+    }
+
+    /// Returns the thread's cursor in the systree.
+    pub fn cursor(&self) -> &Cursor {
+        &self.sys
+    }
+
+    /// Opens the systree for writing.
+    pub fn write(&self) -> WriteGuard<'_> {
+        self.sys.write()
+    }
+}
 
 /// HashThread capabilities reported to scheduler for work assignment decisions.
 ///

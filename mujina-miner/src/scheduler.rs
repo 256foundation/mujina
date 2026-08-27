@@ -1643,18 +1643,26 @@ mod tests {
         range
     }
 
+    fn make_test_cpu_thread(name: impl Into<String>) -> crate::cpu_miner::CpuHashThread {
+        use crate::cpu_miner::{CpuHashThread, CpuThreadAttributes};
+        use crate::systree::{Tree, Unconfigured};
+
+        let name = name.into();
+        let tree = Tree::new(Arc::new(Unconfigured));
+        let attrs = CpuThreadAttributes::attach(&tree.root().child(&name));
+        CpuHashThread::new(name, attrs, 0)
+    }
+
     fn setup_scheduler_with_cpu_threads(
         thread_count: usize,
     ) -> (Scheduler, SourceId, ShareStream, Vec<ThreadId>) {
-        use crate::cpu_miner::CpuHashThread;
-
         let mut scheduler = Scheduler::new();
         let share_channels = ShareStream::new();
 
         let thread_ids: Vec<ThreadId> = (0..thread_count)
             .map(|i| {
                 scheduler.threads.insert(ThreadEntry {
-                    thread: Box::new(CpuHashThread::new(format!("cpu-{i}"), 100, 0)),
+                    thread: Box::new(make_test_cpu_thread(format!("cpu-{i}"))),
                     hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
                     expected: Some(HashRate::from_megahashes(1.0)),
                 })
@@ -1851,25 +1859,23 @@ mod tests {
 
     #[tokio::test]
     async fn assign_job_idles_slowest_threads_first() {
-        use crate::cpu_miner::CpuHashThread;
-
         let mut scheduler = Scheduler::new();
         let mut share_channels = ShareStream::new();
 
         // Register the slowest thread first so slotmap order does not
         // accidentally favor the faster threads.
         let slow_id = scheduler.threads.insert(ThreadEntry {
-            thread: Box::new(CpuHashThread::new("slow".into(), 100, 0)),
+            thread: Box::new(make_test_cpu_thread("slow")),
             hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
             expected: Some(HashRate::from_megahashes(1.0)),
         });
         let fast_a = scheduler.threads.insert(ThreadEntry {
-            thread: Box::new(CpuHashThread::new("fast-a".into(), 100, 0)),
+            thread: Box::new(make_test_cpu_thread("fast-a")),
             hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
             expected: Some(HashRate::from_terahashes(1.0)),
         });
         let fast_b = scheduler.threads.insert(ThreadEntry {
-            thread: Box::new(CpuHashThread::new("fast-b".into(), 100, 0)),
+            thread: Box::new(make_test_cpu_thread("fast-b")),
             hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
             expected: Some(HashRate::from_gigahashes(500.0)),
         });
