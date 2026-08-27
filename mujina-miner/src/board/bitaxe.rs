@@ -29,7 +29,7 @@ use crate::{
             thread::BM13xxThread,
             topology::TopologySpec,
         },
-        hash_thread::HashThread,
+        hash_thread::{HashThread, ThreadAttributes},
     },
     hw_trait::{
         gpio::{Gpio, GpioPin, PinValue},
@@ -45,9 +45,11 @@ use crate::{
     },
     peripheral::{
         emc2101::{DiodeCalibration, Emc2101, Emc2101Config, Percent},
+        fan::FanAttributes,
+        regulator::RegulatorAttributes,
         tps546::{Tps546, Tps546Config, Tps546Regulator},
     },
-    systree::Cursor,
+    systree::{Cursor, Report, WriteGuard},
     tracing::prelude::*,
     transport::{
         UsbDeviceInfo,
@@ -66,6 +68,12 @@ const MODEL: BoardModel = BoardModel {
     name: "Bitaxe Gamma",
     key: "bitaxe-gamma",
 };
+
+/// Default fan duty cycle applied when no target is configured.
+///
+/// Without a thermal control loop, an unset target runs the fan at
+/// full speed.
+const DEFAULT_FAN_DUTY: Ratio = Ratio::from_percent(100.0);
 
 inventory::submit! {
     crate::board::BoardDescriptor {
@@ -148,7 +156,8 @@ async fn create_from_usb(
         .clone()
         .unwrap_or_else(|| "unknown".into());
     let board_name = format!("bitaxe-{serial}");
-    let (attrs, claim) = BoardAttributes::attach_usb(&boards, MODEL, &device);
+    let (board, claim) = BoardAttributes::attach_usb(&boards, MODEL, &device);
+    let attrs = BitaxeAttributes::attach(board.clone());
 
     let initial_state = BoardTelemetry {
         name: board_name.clone(),
@@ -160,13 +169,18 @@ async fn create_from_usb(
 
     let info = BoardInfo {
         model: MODEL.name.to_string(),
-        key: attrs.key().to_string(),
+        key: board.key().to_string(),
         serial_number: device.serial_number.clone(),
     };
 
     let cancel = CancellationToken::new();
-    let monitor_handle =
-        hardware.spawn_monitor(board_name, thread_shutdown_tx, telemetry_tx, cancel.clone());
+    let monitor_handle = hardware.spawn_monitor(
+        board_name,
+        attrs,
+        thread_shutdown_tx,
+        telemetry_tx,
+        cancel.clone(),
+    );
 
     let voltage_regulator = Tps546Regulator::new(hardware.regulator.clone());
 
@@ -183,9 +197,17 @@ async fn create_from_usb(
         voltage_regulator: Box::new(voltage_regulator),
     };
 
+    // One chip, so the chain's nameplate rate is the chip's.
+    let chip = chip_config::bm1370();
+    let sys_thread = board.cursor().child("threads").child("0");
+    let thread_attrs = ThreadAttributes::attach(&sys_thread);
+    thread_attrs
+        .write()
+        .set(&thread_attrs.hashrate, chip.nameplate);
+
     let thread = BM13xxThread::new(
         thread_name,
-        chip_config::bm1370(),
+        chip,
         TopologySpec::single_domain(1),
         data_reader,
         data_writer,
@@ -206,6 +228,50 @@ async fn create_from_usb(
         telemetry_rx,
         shutdown: Some(shutdown),
     })
+}
+
+/// Systree attributes owned by a Bitaxe Gamma board.
+///
+/// Combines the common board attributes with the ASIC diode
+/// temperature, core regulator, and fan attributes.
+struct BitaxeAttributes {
+    board: BoardAttributes,
+
+    /// Temperature of the diode on the ASIC die.
+    ///
+    /// Measured by the board and published under chip 0 alongside
+    /// hash-thread chip metrics.
+    chip_0_temperature: Report<Option<Temperature>>,
+
+    /// Core power rail regulator attributes.
+    core: RegulatorAttributes,
+
+    /// Board fan attributes.
+    fan: FanAttributes,
+}
+
+impl BitaxeAttributes {
+    /// Attaches Bitaxe-specific attributes under `board`'s cursor.
+    fn attach(board: BoardAttributes) -> Self {
+        let sys = board.cursor().clone();
+
+        Self {
+            chip_0_temperature: sys
+                .child("threads")
+                .child("0")
+                .child("chips")
+                .child("0")
+                .report("temperature", None),
+            core: RegulatorAttributes::attach(&sys.child("regulators").child("core")),
+            fan: FanAttributes::attach(&sys.child("fans").child("0")),
+            board,
+        }
+    }
+
+    /// Acquires a write guard on the systree.
+    fn write(&self) -> WriteGuard<'_> {
+        self.board.write()
+    }
 }
 
 /// The assembled hardware of one Bitaxe Gamma board.
@@ -278,6 +344,7 @@ impl BitaxeDevice {
     fn spawn_monitor(
         &self,
         board_name: String,
+        attrs: BitaxeAttributes,
         thread_shutdown: watch::Sender<()>,
         telemetry_tx: watch::Sender<BoardTelemetry>,
         cancel: CancellationToken,
@@ -285,6 +352,7 @@ impl BitaxeDevice {
         let monitor = BitaxeMonitor {
             emc2101: self.emc2101.clone(),
             regulator: self.regulator.clone(),
+            attrs,
             thread_shutdown,
             board_name,
             board_model: MODEL.name,
@@ -302,6 +370,10 @@ impl BitaxeDevice {
 struct BitaxeMonitor {
     emc2101: Arc<Mutex<Emc2101<BitaxeRawI2c>>>,
     regulator: Arc<Mutex<Tps546<BitaxeRawI2c>>>,
+
+    /// Board systree attributes for publishing telemetry and reading
+    /// client settings.
+    attrs: BitaxeAttributes,
 
     /// Shutdown signal to the hash threads. A send requests
     /// shutdown; a thread's exit drops its receiver.
@@ -321,6 +393,12 @@ impl BitaxeMonitor {
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut last_log = Instant::now();
 
+        // Subscribe before reading so a write between the two wakes
+        // the select loop instead of going unseen.
+        let mut fan_duty = self.attrs.fan.target_duty.subscribe();
+        let asked = *fan_duty.borrow_and_update();
+        self.apply_fan_duty(asked).await;
+
         loop {
             tokio::select! {
                 _ = tick.tick() => {
@@ -330,6 +408,10 @@ impl BitaxeMonitor {
                         return;
                     }
                 }
+                Ok(()) = fan_duty.changed() => {
+                    let asked = *fan_duty.borrow_and_update();
+                    self.apply_fan_duty(asked).await;
+                }
                 _ = cancel.cancelled() => {
                     self.shutdown().await;
                     if let Err(e) = self.emc2101.lock().await.set_fan_speed(Percent::new_clamped(25)).await {
@@ -338,6 +420,17 @@ impl BitaxeMonitor {
                     return;
                 }
             }
+        }
+    }
+
+    /// Applies the configured fan duty cycle, or [`DEFAULT_FAN_DUTY`]
+    /// when unset.
+    async fn apply_fan_duty(&mut self, target: Option<Ratio>) {
+        let asked = target.unwrap_or(DEFAULT_FAN_DUTY);
+        let speed = Percent::new_clamped(asked.percent() as u8);
+        match self.emc2101.lock().await.set_fan_speed(speed).await {
+            Ok(()) => debug!(%asked, "Fan duty set"),
+            Err(e) => warn!(%asked, error = %e, "Failed to set the fan duty"),
         }
     }
 
@@ -371,24 +464,7 @@ impl BitaxeMonitor {
             )
         };
 
-        let (vin, vout, iout_ma, power_mw, vr_temp) = {
-            let mut reg = self.regulator.lock().await;
-
-            if let Err(e) = reg.check_status().await {
-                error!("Power controller fault: {}", e);
-                if let Err(e) = reg.clear_faults().await {
-                    error!("Failed to clear faults: {}", e);
-                }
-            }
-
-            (
-                reg.get_vin().await.ok(),
-                reg.get_vout().await.ok(),
-                reg.get_iout().await.ok(),
-                reg.get_power().await.ok(),
-                reg.get_temperature().await.ok(),
-            )
-        };
+        let core = self.regulator.lock().await.read_telemetry().await;
 
         const EXPECTED_MIN_C: f32 = 0.0;
         const EXPECTED_MAX_C: f32 = 120.0;
@@ -435,6 +511,23 @@ impl BitaxeMonitor {
             None
         };
 
+        // Publish all readings under one write guard so snapshots
+        // never mix values from different passes. Failed reads publish
+        // `None` instead of leaving stale values in the tree.
+        {
+            let mut published = self.attrs.write();
+            published.set(
+                &self.attrs.chip_0_temperature,
+                asic_temp.map(Temperature::from_celsius),
+            );
+            self.attrs.core.publish(&mut published, &core);
+            published.set(&self.attrs.fan.rpm, fan_rpm);
+            published.set(
+                &self.attrs.fan.duty,
+                fan_percent.map(|p| Ratio::from_percent(p as f32)),
+            );
+        }
+
         // Without reliable temperature readings we cannot operate
         // safely. Shut down the board.
         if self.bad_thermal_count >= BAD_READING_LIMIT {
@@ -469,21 +562,21 @@ impl BitaxeMonitor {
                 },
                 TemperatureSensor {
                     name: "vr".into(),
-                    temperature: vr_temp.map(|t| Temperature::from_celsius(t as f32)),
+                    temperature: core.temperature,
                 },
             ],
             powers: vec![
                 PowerMeasurement {
                     name: "input".into(),
-                    voltage_v: vin.map(|v| v.volts()),
+                    voltage_v: core.input_voltage.map(|v| v.volts()),
                     current_a: None,
                     power_w: None,
                 },
                 PowerMeasurement {
                     name: "core".into(),
-                    voltage_v: vout.map(|v| v.volts()),
-                    current_a: iout_ma.map(|ma| ma as f32 / 1000.0),
-                    power_w: power_mw.map(|mw| mw as f32 / 1000.0),
+                    voltage_v: core.voltage.map(|v| v.volts()),
+                    current_a: core.current.map(|c| c.amperes()),
+                    power_w: core.power.map(|p| p.watts()),
                 },
             ],
             threads: Vec::new(), // TODO: populate from hash thread telemetry
@@ -499,11 +592,11 @@ impl BitaxeMonitor {
                 asic_temp_c = ?asic_temp,
                 fan_percent = ?fan_percent,
                 fan_rpm = ?fan_rpm,
-                vr_temp_c = ?vr_temp,
-                power_w = ?power_mw.map(|mw| mw as f32 / 1000.0),
-                current_a = ?iout_ma.map(|ma| ma as f32 / 1000.0),
-                vin_v = ?vin.map(|v| v.volts()),
-                vout_v = ?vout.map(|v| v.volts()),
+                vr_temp_c = ?core.temperature.map(Temperature::as_degrees_c),
+                power_w = ?core.power.map(|p| p.watts()),
+                current_a = ?core.current.map(|c| c.amperes()),
+                vin_v = ?core.input_voltage.map(|v| v.volts()),
+                vout_v = ?core.voltage.map(|v| v.volts()),
                 "Board status"
             );
         }
