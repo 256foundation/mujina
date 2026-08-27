@@ -14,9 +14,9 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use super::pmbus::{self, PmbusCommand, StatusDecoder, VoutMode, linear11};
-use super::regulator::VoltageRegulator;
+use super::regulator::{RegulatorReadings, VoltageRegulator};
 use crate::hw_trait::I2c;
-use crate::types::{Ratio, Voltage};
+use crate::types::{Current, Power, Ratio, Temperature, Voltage};
 
 /// Constants for TPS546 device identification
 pub mod constants {
@@ -623,6 +623,39 @@ impl<I2C: I2c> Tps546<I2C> {
         let iout_ma = self.get_iout().await?;
         let power_mw = (vout.mv() as u64 * iout_ma as u64) / 1000;
         Ok(power_mw as u32)
+    }
+
+    /// Reads the chip's status and telemetry for one monitor pass.
+    ///
+    /// A fault in the status is logged and cleared, and the reads
+    /// go on.
+    pub async fn read_telemetry(&mut self) -> RegulatorReadings {
+        if let Err(e) = self.check_status().await {
+            error!("Power controller fault: {}", e);
+            if let Err(e) = self.clear_faults().await {
+                error!("Failed to clear faults: {}", e);
+            }
+        }
+
+        RegulatorReadings {
+            input_voltage: self.get_vin().await.ok(),
+            voltage: self.get_vout().await.ok(),
+            current: self
+                .get_iout()
+                .await
+                .ok()
+                .map(|ma| Current::from_ma(ma.into())),
+            power: self
+                .get_power()
+                .await
+                .ok()
+                .map(|mw| Power::from_mw(mw.into())),
+            temperature: self
+                .get_temperature()
+                .await
+                .ok()
+                .map(|c| Temperature::from_celsius(c as f32)),
+        }
     }
 
     /// Check and report status
@@ -1342,6 +1375,7 @@ mod tests {
     struct RegisterTable {
         registers: HashMap<u8, Vec<u8>>,
         reads: Vec<u8>,
+        writes: Vec<Vec<u8>>,
     }
 
     impl RegisterTable {
@@ -1352,13 +1386,24 @@ mod tests {
                     .map(|(cmd, bytes)| (cmd.as_u8(), bytes.to_vec()))
                     .collect(),
                 reads: Vec::new(),
+                writes: Vec::new(),
             }
+        }
+
+        /// Returns the write transactions that began with `command`.
+        fn writes_of(&self, command: PmbusCommand) -> Vec<&[u8]> {
+            self.writes
+                .iter()
+                .filter(|bytes| bytes[0] == command.as_u8())
+                .map(Vec::as_slice)
+                .collect()
         }
     }
 
     #[async_trait]
     impl I2c for RegisterTable {
-        async fn write(&mut self, _addr: u8, _data: &[u8]) -> HwResult<()> {
+        async fn write(&mut self, _addr: u8, data: &[u8]) -> HwResult<()> {
+            self.writes.push(data.to_vec());
             Ok(())
         }
 
@@ -1417,6 +1462,56 @@ mod tests {
         }
     }
 
+    /// Returns telemetry registers with the given status registers.
+    ///
+    /// Simulates a 12 V input and a 1.25 V output at 10 A.
+    fn telemetry_table(status: &[(PmbusCommand, &[u8])]) -> RegisterTable {
+        let mut registers: Vec<(PmbusCommand, &[u8])> = vec![
+            (PmbusCommand::VoutMode, &[0x17]),
+            // SLINEAR11 96 * 2^-3
+            (PmbusCommand::ReadVin, &[0x60, 0xE8]),
+            // ULINEAR16 640 * 2^-9
+            (PmbusCommand::ReadVout, &[0x80, 0x02]),
+            // SLINEAR11 40 * 2^-2
+            (PmbusCommand::ReadIout, &[0x28, 0xF0]),
+        ];
+        registers.extend_from_slice(status);
+        RegisterTable::new(&registers)
+    }
+
+    #[tokio::test]
+    async fn telemetry_gives_each_reading_and_none_for_a_read_that_fails() {
+        let clean = [(PmbusCommand::StatusWord, &[0x00, 0x00][..])];
+        let mut tps = Tps546::new(telemetry_table(&clean), config());
+
+        let readings = tps.read_telemetry().await;
+
+        assert_eq!(
+            readings,
+            RegulatorReadings {
+                input_voltage: Some(Voltage::from_volts(12.0)),
+                voltage: Some(Voltage::from_volts(1.25)),
+                current: Some(Current::from_ma(10_000)),
+                power: Some(Power::from_mw(12_500)),
+                temperature: None,
+            }
+        );
+        assert!(tps.i2c.writes_of(PmbusCommand::ClearFaults).is_empty());
+    }
+
+    #[tokio::test]
+    async fn telemetry_clears_a_fault_it_finds() {
+        let faulted = [
+            (PmbusCommand::StatusWord, &[0x00, 0x80][..]),
+            (PmbusCommand::StatusVout, &[0x80][..]),
+        ];
+        let mut tps = Tps546::new(telemetry_table(&faulted), config());
+
+        let readings = tps.read_telemetry().await;
+
+        assert_eq!(tps.i2c.writes_of(PmbusCommand::ClearFaults).len(), 1);
+        assert_eq!(readings.voltage, Some(Voltage::from_volts(1.25)));
+    }
     /// STATUS_WORD with only PGOOD and OFF set, as the chip reports
     /// it while the output is commanded off and no fault is latched.
     const OFF_STATUS: [u8; 2] = [0x40, 0x08];
