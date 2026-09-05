@@ -2457,12 +2457,13 @@ work above.
     ids encoded shifted left 3) and the S19j Pro capture, whose factory
     job ids exceed 15: a captured result header of 0xF2 decodes as job
     id 30 with subcore_id 2, which a 4+4 packing cannot express.
-[^bm1362subcore]: The runt core (every chip's core 64, three of its
-    eight sub-cores dead) never reports a dead sub-core. When the
+[^bm1362subcore]: Cores 4 and 64 of each BM1362 have their top three
+    sub-cores dead, and neither core reports a dead sub-core. When the
     version counter's low bits point at a dead sub-core, the subcore_id
-    names the live sub-core that hashed in its place. The runt's forced
-    substitutions are understood; the 8% background rate on whole cores
-    is not.
+    identifies the live sub-core that hashed in its place. Evidence:
+    capture-verified for core 64, and measured for core 4 on the
+    EmberOne00. The forced substitutions in these two cores are
+    understood; the 8% background rate on whole cores is not.
 [^corenum]: The BM1397 register documentation reads the chip-ID
     register's third byte as a core count
     (https://github.com/skot/BM1397/blob/master/registers.md), but the
@@ -2471,10 +2472,11 @@ work above.
     https://github.com/skot/BM1397/blob/master/bm1366_registers.md
 [^bm1362topo]: The S19j Pro's stock firmware records the BM1362's counts
     in a topology config. The config counts 514 hashing units, not the
-    520 of 65 full cores. Three of the six missing units are the dead
-    sub-cores of the runt core, every chip's core 64. The other three
-    presumably sit in the other cores; one missing sub-core lowers a
-    core's nonce rate too little to show in the captures.
+    520 of 65 full cores. The six missing units are the top three
+    sub-cores of core 4 and of core 64, at the same positions on each
+    die. Evidence: measured on the EmberOne00's eleven healthy chips
+    over an hour at difficulty 8, where those six sub-cores alone never
+    report a nonce, against about 54 reports for each live sub-core.
 [^pr420]: https://github.com/bitaxeorg/ESP-Miner/pull/420
 [^bm1370bits]: The S21 Pro capture (65 chips, per-chip offsets stepping
     evenly across the 16-bit range) shows no fixed per-chip bit and none
