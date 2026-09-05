@@ -98,6 +98,13 @@ impl Chain {
         &self.chips[id.index()]
     }
 
+    /// Finds the chip with the given assigned address.
+    pub fn index_of_address(&self, address: u8) -> Option<ChipId> {
+        self.chips()
+            .find(|(_, chip)| chip.address == address)
+            .map(|(id, _)| id)
+    }
+
     pub fn chip_mut(&mut self, id: ChipId) -> &mut Chip {
         &mut self.chips[id.index()]
     }
@@ -238,6 +245,21 @@ mod tests {
         pub mod bitaxe {
             pub const CHIP_COUNT: usize = 1;
             pub const CHIP_ADDRESS: u8 = 0x00;
+        }
+    }
+
+    #[test]
+    fn index_of_address_finds_the_chip_holding_it() {
+        let mut chain = Chain::from_topology(&TopologySpec::single_domain(3));
+        chain.assign_addresses().unwrap();
+
+        let taken: Vec<u8> = chain.chips().map(|(_, chip)| chip.address).collect();
+        for (id, chip) in chain.chips() {
+            assert_eq!(chain.index_of_address(chip.address), Some(id));
+        }
+        // An address that no chip took finds none
+        for address in (0..=u8::MAX).filter(|address| !taken.contains(address)) {
+            assert_eq!(chain.index_of_address(address), None, "{address:#04x}");
         }
     }
 
