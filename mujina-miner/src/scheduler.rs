@@ -456,7 +456,8 @@ impl Scheduler {
             self.remove_tasks_where(share_channels, |e| e.source_id == source_id);
         }
 
-        // Split the extranonce range evenly across the currently-eligible threads.
+        // Split the extranonce range evenly across eligible threads, capping at
+        // the range capacity so excess threads remain idle rather than panicking.
         //
         // TODO: A thread that becomes eligible later is handed the full extranonce
         // range on its first report, overlapping these slices until the next
@@ -466,9 +467,35 @@ impl Scheduler {
             debug!(source = %source_name, "No eligible threads yet, job cached for later");
             return;
         }
-        let extranonce_slices = full_extranonce_range
-            .split(eligible.len())
-            .expect("Failed to split extranonce range among threads");
+
+        let extranonce_values = full_extranonce_range.iter().remaining();
+        let eligible_count = eligible.len();
+        let usable_count = usize::try_from(extranonce_values)
+            .map(|v| v.min(eligible_count))
+            .unwrap_or(eligible_count);
+
+        if usable_count < eligible_count {
+            let idle_count = eligible_count - usable_count;
+            warn!(
+                source = %source_name,
+                eligible_threads = eligible_count,
+                extranonce_values,
+                assigned_threads = usable_count,
+                idle_threads = idle_count,
+                "Extranonce space smaller than eligible thread count; \
+                 leaving excess threads idle"
+            );
+        }
+
+        let Some(extranonce_slices) = full_extranonce_range.split(usable_count) else {
+            error!(
+                source = %source_name,
+                usable_threads = usable_count,
+                extranonce_values,
+                "Failed to split extranonce range"
+            );
+            return;
+        };
 
         for (thread_id, extranonce_range) in eligible.into_iter().zip(extranonce_slices) {
             let starting_extranonce = Some(extranonce_range.start());
@@ -1363,9 +1390,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[should_panic] // known bug: scheduler panics when extranonce space is smaller than thread count
-    async fn assign_job_when_extranonce_space_smaller_than_thread_count() {
+    fn make_test_job(extranonce_width: usize) -> JobTemplate {
         use crate::job_source::{
             ExtranonceRange, GeneralPurposeBits, MerkleRootTemplate, VersionTemplate,
         };
@@ -1373,14 +1398,38 @@ mod tests {
         use bitcoin::hashes::Hash;
         use bitcoin::{BlockHash, CompactTarget};
 
-        let mut scheduler = Scheduler::new();
-        let mut share_channels = ShareStream::new();
+        JobTemplate {
+            id: "job-1".into(),
+            prev_blockhash: BlockHash::all_zeros(),
+            version: VersionTemplate::new(
+                Version::from_consensus(0x20000000),
+                GeneralPurposeBits::none(),
+            )
+            .unwrap(),
+            bits: CompactTarget::from_consensus(0x1d00ffff),
+            share_target: Target::MAX,
+            time: 0,
+            merkle_root: MerkleRootKind::Computed(MerkleRootTemplate {
+                coinbase_prefix: vec![],
+                extranonce_prefix: vec![],
+                extranonce_range: ExtranonceRange::full(extranonce_width).unwrap(),
+                coinbase_suffix: vec![],
+                merkle_branches: vec![],
+            }),
+        }
+    }
 
-        let thread_tasks: Vec<Arc<std::sync::Mutex<Vec<HashTask>>>> = (0..257)
+    type TestThreadTasks = Arc<std::sync::Mutex<Vec<HashTask>>>;
+    type TestSchedulerSetup = (Scheduler, SourceId, ShareStream, Vec<TestThreadTasks>);
+
+    fn setup_scheduler_with_threads(thread_count: usize) -> TestSchedulerSetup {
+        let mut scheduler = Scheduler::new();
+        let share_channels = ShareStream::new();
+
+        let thread_tasks: Vec<TestThreadTasks> = (0..thread_count)
             .map(|_| Arc::new(std::sync::Mutex::new(Vec::new())))
             .collect();
 
-        // 257 eligible threads against a 1-byte (256-value) extranonce space.
         for (i, tasks) in thread_tasks.iter().enumerate() {
             scheduler.threads.insert(ThreadEntry {
                 thread: Box::new(StubThread::new(format!("stub-{i}"), tasks.clone())),
@@ -1398,25 +1447,17 @@ mod tests {
             difficulty_alarm: DebouncedAlarm::new(HIGH_DIFFICULTY_DEBOUNCE),
         });
 
-        let template = JobTemplate {
-            id: "job-1".into(),
-            prev_blockhash: BlockHash::all_zeros(),
-            version: VersionTemplate::new(
-                Version::from_consensus(0x20000000),
-                GeneralPurposeBits::none(),
-            )
-            .unwrap(),
-            bits: CompactTarget::from_consensus(0x1d00ffff),
-            share_target: Target::MAX,
-            time: 0,
-            merkle_root: MerkleRootKind::Computed(MerkleRootTemplate {
-                coinbase_prefix: vec![],
-                extranonce_prefix: vec![],
-                extranonce_range: ExtranonceRange::full(1).unwrap(),
-                coinbase_suffix: vec![],
-                merkle_branches: vec![],
-            }),
-        };
+        (scheduler, source_id, share_channels, thread_tasks)
+    }
+
+    #[tokio::test]
+    async fn assign_job_when_extranonce_space_smaller_than_thread_count() {
+        use crate::job_source::ExtranonceRange;
+
+        let (mut scheduler, source_id, mut share_channels, thread_tasks) =
+            setup_scheduler_with_threads(257);
+
+        let template = make_test_job(1);
 
         scheduler
             .assign_job_to_threads(
@@ -1426,5 +1467,108 @@ mod tests {
                 &mut share_channels,
             )
             .await;
+
+        // Exactly 256 tasks created (capped by extranonce space size)
+        assert_eq!(scheduler.tasks.len(), 256);
+
+        // First 256 threads received work
+        for (i, task_store) in thread_tasks.iter().enumerate().take(256) {
+            let tasks = task_store.lock().unwrap();
+            assert_eq!(tasks.len(), 1, "thread {i} should receive exactly one task");
+        }
+
+        // The 257th thread remains idle
+        assert_eq!(
+            thread_tasks[256].lock().unwrap().len(),
+            0,
+            "thread 256 (the 257th thread) should remain idle"
+        );
+
+        // Assigned ranges are non-overlapping and cover the full 1-byte space
+        let assigned: Vec<_> = thread_tasks
+            .iter()
+            .take(256)
+            .flat_map(|task_store| {
+                let tasks = task_store.lock().unwrap();
+                let range = tasks[0]
+                    .extranonce_range
+                    .expect("extranonce range assigned");
+                assert_eq!(range.width(), 1);
+                range.iter().collect::<Vec<_>>()
+            })
+            .collect();
+        let expected: Vec<_> = ExtranonceRange::full(1).unwrap().iter().collect();
+        assert_eq!(assigned, expected);
+    }
+
+    #[tokio::test]
+    async fn assign_job_boundary_threads_fewer_than_extranonce_space() {
+        use crate::job_source::ExtranonceRange;
+
+        let (mut scheduler, source_id, mut share_channels, thread_tasks) =
+            setup_scheduler_with_threads(255);
+
+        let template = make_test_job(1);
+
+        scheduler
+            .assign_job_to_threads(
+                AssignMode::Replace,
+                source_id,
+                template,
+                &mut share_channels,
+            )
+            .await;
+
+        assert_eq!(scheduler.tasks.len(), 255);
+        for task_store in &thread_tasks {
+            assert_eq!(task_store.lock().unwrap().len(), 1);
+        }
+
+        let assigned: Vec<_> = thread_tasks
+            .iter()
+            .flat_map(|task_store| {
+                let tasks = task_store.lock().unwrap();
+                tasks[0]
+                    .extranonce_range
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let expected: Vec<_> = ExtranonceRange::full(1).unwrap().iter().collect();
+        assert_eq!(assigned, expected);
+    }
+
+    #[tokio::test]
+    async fn assign_job_boundary_threads_equal_to_extranonce_space() {
+        use crate::job_source::ExtranonceRange;
+
+        let (mut scheduler, source_id, mut share_channels, thread_tasks) =
+            setup_scheduler_with_threads(256);
+
+        let template = make_test_job(1);
+
+        scheduler
+            .assign_job_to_threads(
+                AssignMode::Replace,
+                source_id,
+                template,
+                &mut share_channels,
+            )
+            .await;
+
+        assert_eq!(scheduler.tasks.len(), 256);
+        let assigned: Vec<_> = thread_tasks
+            .iter()
+            .flat_map(|task_store| {
+                let tasks = task_store.lock().unwrap();
+                assert_eq!(tasks.len(), 1);
+                let range = tasks[0].extranonce_range.unwrap();
+                assert_eq!(range.iter().remaining(), 1);
+                range.iter().collect::<Vec<_>>()
+            })
+            .collect();
+        let expected: Vec<_> = ExtranonceRange::full(1).unwrap().iter().collect();
+        assert_eq!(assigned, expected);
     }
 }
