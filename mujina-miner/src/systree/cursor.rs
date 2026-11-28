@@ -117,6 +117,28 @@ impl Cursor {
         self.attach_setting(name, default, Some(SettingCell::checking(check)))
     }
 
+    /// Registers a check over two settings.
+    ///
+    /// A setting's validator sees one value. This check sees the
+    /// values the two settings would take once a change is in, so a
+    /// write or a reload that moves both is judged on the new pair.
+    /// A write the check refuses is refused whole. Values from the
+    /// layers that it refuses get a warning, and both settings take
+    /// their defaults. The check also runs once now, on the values
+    /// the settings resolved to as they attached.
+    ///
+    /// The check lives until one of the two settings leaves the
+    /// tree. It runs while the tree is locked, so it must not
+    /// attach an attribute or open a guard.
+    pub fn check_pair<A: SettingValue, B: SettingValue>(
+        &self,
+        first: &Setting<A>,
+        second: &Setting<B>,
+        check: impl Fn(&A, &B) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        self.tree.attach_pair(first, second, check);
+    }
+
     /// Returns the subtree under this cursor as JSON.
     ///
     /// Returns `None` when no attribute lies at or under this path,
@@ -164,8 +186,8 @@ impl Cursor {
         let path = self.path.child(&with_unit(name, T::UNIT));
         let cell = Arc::new(SettingCell::new(default, check));
 
-        self.tree.attach_setting(path, cell.clone());
-        Setting::new(cell)
+        self.tree.attach_setting(path.clone(), cell.clone());
+        Setting::new(cell, path)
     }
 }
 

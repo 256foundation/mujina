@@ -22,12 +22,15 @@
 //! Two kinds of attribute live here. The daemon writes a report and
 //! a client reads it. A client writes a setting and the daemon
 //! obeys it, and its value comes from the configuration layers
-//! through a [`Resolver`].
+//! through a [`Resolver`]. A component can register a check over
+//! two settings that limit each other, which sees the values both
+//! would take after a change (see [`Cursor::check_pair`]).
 
 mod attribute;
 mod cursor;
 mod guard;
 mod member;
+mod pair;
 mod path;
 mod render;
 mod resolver;

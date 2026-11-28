@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio_stream::StreamExt;
 
 use super::*;
+use crate::testing::limits::{attach_limits, in_order};
 
 /// Returns a cursor on the root of an empty tree.
 fn root() -> Cursor {
@@ -364,9 +365,24 @@ impl Layers {
         })
     }
 
+    /// Returns layers with an entry for each selector given.
+    fn supplying(entries: &[(&str, Value)]) -> Arc<Self> {
+        let layers = Self::holding_nothing();
+        layers.supply(entries);
+        layers
+    }
+
     /// Replaces all entries with one.
     fn hold(&self, selector: &str, value: Value) {
         *self.entries.lock() = vec![(rule(selector), value)];
+    }
+
+    /// Replaces the entries with the ones given.
+    fn supply(&self, entries: &[(&str, Value)]) {
+        *self.entries.lock() = entries
+            .iter()
+            .map(|(selector, value)| (rule(selector), value.clone()))
+            .collect();
     }
 
     /// Drops all entries.
@@ -987,4 +1003,205 @@ fn a_member_is_not_a_value_a_client_can_write() {
         refused,
         Err(WriteError::Refused(_, ValueError::Member))
     ));
+}
+
+/// Returns entries for the minimum and the maximum under a branch.
+fn limits(branch: &str, minimum: f64, maximum: f64) -> [(String, Value); 2] {
+    [
+        (format!("{branch}/target_min_voltage_v"), json!(minimum)),
+        (format!("{branch}/target_max_voltage_v"), json!(maximum)),
+    ]
+}
+
+/// Borrows the selectors of a list of entries, for the layers.
+fn borrowed(entries: &[(String, Value)]) -> Vec<(&str, Value)> {
+    entries
+        .iter()
+        .map(|(selector, value)| (selector.as_str(), value.clone()))
+        .collect()
+}
+
+#[test]
+fn a_pair_already_out_of_order_returns_to_its_defaults_when_its_check_is_registered() {
+    let tree = tree_over(Layers::supplying(&borrowed(&limits("", 1.3, 1.2))));
+    let root = tree.root();
+    let minimum = root.setting("target_min_voltage_v", None::<f64>);
+    let maximum = root.setting("target_max_voltage_v", None::<f64>);
+    let watcher = minimum.subscribe();
+    assert_eq!(minimum.get(), Some(1.3), "no check sees it yet");
+
+    root.check_pair(&minimum, &maximum, in_order);
+
+    assert_eq!((minimum.get(), maximum.get()), (None, None));
+    assert_eq!(
+        (minimum.origin(), maximum.origin()),
+        (Origin::Builtin, Origin::Builtin)
+    );
+    assert!(watcher.has_changed().expect("the attribute is alive"));
+}
+
+#[test]
+fn a_pair_in_order_keeps_its_values_when_its_check_is_registered() {
+    let tree = tree_over(Layers::supplying(&borrowed(&limits("", 1.1, 1.2))));
+
+    let (minimum, maximum) = attach_limits(&tree.root());
+
+    assert_eq!((minimum.get(), maximum.get()), (Some(1.1), Some(1.2)));
+    assert_eq!(
+        (minimum.origin(), maximum.origin()),
+        (Origin::Admin, Origin::Admin)
+    );
+}
+
+#[test]
+fn a_layer_change_to_a_pair_out_of_order_returns_both_members_to_their_defaults() {
+    let layers = Layers::supplying(&borrowed(&limits("", 1.0, 1.2)));
+    let tree = tree_over(layers.clone());
+    let (minimum, maximum) = attach_limits(&tree.root());
+    let watchers = (minimum.subscribe(), maximum.subscribe());
+
+    layers.supply(&borrowed(&limits("", 1.3, 1.2)));
+    tree.resolve_all();
+
+    assert_eq!((minimum.get(), maximum.get()), (None, None));
+    assert_eq!(
+        (minimum.origin(), maximum.origin()),
+        (Origin::Builtin, Origin::Builtin)
+    );
+    assert!(watchers.0.has_changed().expect("the attribute is alive"));
+    assert!(watchers.1.has_changed().expect("the attribute is alive"));
+}
+
+#[test]
+fn a_layer_change_moves_a_pair_past_its_old_values_in_either_direction() {
+    let layers = Layers::supplying(&borrowed(&limits("", 1.0, 1.1)));
+    let tree = tree_over(layers.clone());
+    let (minimum, maximum) = attach_limits(&tree.root());
+
+    // The new minimum is above the old maximum.
+    layers.supply(&borrowed(&limits("", 1.2, 1.3)));
+    tree.resolve_all();
+    let raised = (minimum.get(), maximum.get());
+
+    // The new maximum is below the old minimum.
+    layers.supply(&borrowed(&limits("", 1.0, 1.1)));
+    tree.resolve_all();
+    let lowered = (minimum.get(), maximum.get());
+
+    assert_eq!(raised, (Some(1.2), Some(1.3)));
+    assert_eq!(lowered, (Some(1.0), Some(1.1)));
+}
+
+#[test]
+fn a_layer_change_to_one_member_is_checked_against_the_value_the_other_has() {
+    let layers = Layers::supplying(&borrowed(&limits("", 1.0, 1.2)));
+    let tree = tree_over(layers.clone());
+    let (minimum, maximum) = attach_limits(&tree.root());
+    let on_maximum = maximum.subscribe();
+
+    layers.supply(&borrowed(&limits("", 1.3, 1.2)));
+    tree.resolve_matching(&[rule("/target_min_voltage_v")]);
+
+    assert_eq!((minimum.get(), maximum.get()), (None, None));
+    assert_eq!(maximum.origin(), Origin::Builtin);
+    assert!(on_maximum.has_changed().expect("the attribute is alive"));
+}
+
+#[test]
+fn a_pair_check_sees_the_default_of_a_member_that_rejects_its_value() {
+    let layers = Layers::holding_nothing();
+    let tree = tree_over(layers.clone());
+    let root = tree.root();
+    let minimum = root.setting_checked("target_min_voltage_v", None, within(1.0..=1.4));
+    let maximum = root.setting("target_max_voltage_v", None::<f64>);
+    root.check_pair(&minimum, &maximum, in_order);
+
+    layers.supply(&borrowed(&limits("", 9.0, 1.2)));
+    tree.resolve_all();
+
+    assert_eq!((minimum.get(), maximum.get()), (None, Some(1.2)));
+    assert_eq!(maximum.origin(), Origin::Admin);
+}
+
+#[test]
+fn a_change_is_checked_on_the_values_it_would_give_a_pair_and_stores_nothing() {
+    let tree = tree_over(Layers::supplying(&borrowed(&limits("", 1.0, 1.2))));
+    let (minimum, maximum) = attach_limits(&tree.root());
+    let both = [rule("/target_min_voltage_v"), rule("/target_max_voltage_v")];
+    let after = |entries: [(String, Value); 2]| {
+        move |at: &Path| {
+            entries
+                .iter()
+                .find(|(selector, _)| rule(selector).matches(at))
+                .map(|(_, value)| (value.clone(), Origin::Api))
+        }
+    };
+
+    let one_alone = tree.check_pairs(&both[..1], after(limits("", 1.3, 1.5)));
+    let both_together = tree.check_pairs(&both, after(limits("", 1.3, 1.5)));
+
+    let refusals = one_alone.expect_err("the new minimum is above the old maximum");
+    assert!(matches!(
+        refusals.as_slice(),
+        [WriteError::RefusedTogether(first, second, reason)]
+            if *first == path("/target_min_voltage_v")
+                && *second == path("/target_max_voltage_v")
+                && reason.contains("above")
+    ));
+    assert!(both_together.is_ok());
+    assert_eq!((minimum.get(), maximum.get()), (Some(1.0), Some(1.2)));
+}
+
+#[test]
+fn a_released_member_drops_the_check_over_its_settings() {
+    let tree = tree_over(Layers::holding_nothing());
+    let boards = tree.root().collection("boards");
+    let (board, claim) = boards.member("x");
+    let (minimum, maximum) = attach_limits(&board);
+    let watcher = minimum.subscribe();
+    drop((minimum, maximum));
+
+    drop(claim);
+
+    assert!(
+        watcher.has_changed().is_err(),
+        "the tree kept a check over the settings of a member it removed"
+    );
+}
+
+#[test]
+fn a_member_claimed_again_starts_without_the_check_of_the_claim_before() {
+    let layers = Layers::holding_nothing();
+    let tree = tree_over(layers.clone());
+    let boards = tree.root().collection("boards");
+    let (board, claim) = boards.member("x");
+    attach_limits(&board);
+    drop(claim);
+
+    let (board, _claim) = boards.member("x");
+    let minimum = board.setting("target_min_voltage_v", None::<f64>);
+    let maximum = board.setting("target_max_voltage_v", None::<f64>);
+    layers.supply(&borrowed(&limits("/boards/x", 1.3, 1.2)));
+    tree.resolve_all();
+
+    assert_eq!((minimum.get(), maximum.get()), (Some(1.3), Some(1.2)));
+}
+
+#[test]
+fn a_kept_member_keeps_the_check_over_its_settings() {
+    let layers = Layers::supplying(&borrowed(&limits("/boards/x", 1.0, 1.2)));
+    let tree = tree_over(layers.clone());
+    let boards = tree.root().collection("boards");
+    let (board, claim) = boards.member("x");
+    let (minimum, maximum) = attach_limits(&board);
+    drop(claim);
+    assert_eq!(
+        boards.child("x").child("status").render_json(),
+        Some(json!("absent"))
+    );
+
+    layers.supply(&borrowed(&limits("/boards/x", 1.3, 1.2)));
+    tree.resolve_all();
+
+    assert_eq!((minimum.get(), maximum.get()), (None, None));
 }

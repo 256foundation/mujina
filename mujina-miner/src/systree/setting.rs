@@ -1,5 +1,6 @@
 //! Setting attributes written by clients and configuration files.
 
+use std::any::Any;
 use std::fmt::Display;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -9,7 +10,10 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio_stream::wrappers::WatchStream;
 
-use super::attribute::{Attribute, AttributeKind, SettingValue, ValueError, store_quietly};
+use super::attribute::{
+    Attribute, AttributeKind, Candidate, SettingValue, ValueError, store_quietly,
+};
+use super::path::Path;
 use super::resolver::Origin;
 
 /// A handle to a single value a client sets.
@@ -19,6 +23,7 @@ use super::resolver::Origin;
 /// The value arrives from the layers, through the tree.
 pub struct Setting<T> {
     cell: Arc<SettingCell<T>>,
+    path: Path,
 }
 
 /// Returns a validator that accepts `None` or values inside `range`.
@@ -73,8 +78,33 @@ impl<T: SettingValue> Setting<T> {
         *self.cell.origin.lock()
     }
 
-    pub(super) fn new(cell: Arc<SettingCell<T>>) -> Self {
-        Self { cell }
+    pub(super) fn new(cell: Arc<SettingCell<T>>, path: Path) -> Self {
+        Self { cell, path }
+    }
+
+    /// Returns the path the setting is attached at.
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns a type-erased reference to this attribute.
+    pub(super) fn erased(&self) -> Arc<dyn Attribute> {
+        self.cell.clone()
+    }
+
+    /// Returns the value the setting would take in a change.
+    ///
+    /// A setting the change leaves alone keeps the value it has.
+    pub(super) fn would_take(&self, candidate: Option<&Candidate>) -> T {
+        let new = match candidate {
+            Some(Candidate::Supplied(value, _)) => value.downcast_ref().cloned(),
+            Some(Candidate::Default) => Some(self.cell.default.clone()),
+            None => None,
+        };
+
+        // A candidate of another type is for an attribute attached
+        // over this one, and says nothing about this setting.
+        new.unwrap_or_else(|| self.get())
     }
 }
 
@@ -82,6 +112,7 @@ impl<T> Clone for Setting<T> {
     fn clone(&self) -> Self {
         Self {
             cell: self.cell.clone(),
+            path: self.path.clone(),
         }
     }
 }
@@ -146,23 +177,26 @@ impl<T: SettingValue> Attribute for SettingCell<T> {
         Some(*self.origin.lock())
     }
 
-    fn store_json(&self, value: &Value, origin: Origin) -> Result<bool, ValueError> {
-        let value = self.admit(value)?;
+    fn admit_json(&self, value: &Value) -> Result<Box<dyn Any>, ValueError> {
+        Ok(Box::new(self.admit(value)?))
+    }
+
+    fn store(&self, candidate: Candidate) -> bool {
+        let (value, origin) = match candidate {
+            Candidate::Supplied(value, origin) => match value.downcast() {
+                Ok(value) => (*value, origin),
+                // The tree stores a candidate in the setting that
+                // admitted it, so another type has no way in.
+                Err(_) => return false,
+            },
+            Candidate::Default => (self.default.clone(), Origin::Builtin),
+        };
 
         // A value that came from a higher layer changes where the
         // effective value comes from, even when the value itself
         // reads the same.
         *self.origin.lock() = origin;
 
-        Ok(store_quietly(&self.value, value))
-    }
-
-    fn check_json(&self, value: &Value) -> Result<(), ValueError> {
-        self.admit(value).map(drop)
-    }
-
-    fn reset(&self) -> bool {
-        *self.origin.lock() = Origin::Builtin;
-        store_quietly(&self.value, self.default.clone())
+        store_quietly(&self.value, value)
     }
 }

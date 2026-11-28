@@ -139,6 +139,11 @@ impl Configuration {
     ///
     /// A selector that crosses a saved entry is refused, because the
     /// saved YAML document cannot represent both.
+    ///
+    /// A check over a pair of settings runs last, on the values
+    /// both would take with all the writes in. One request
+    /// can therefore move two settings that limit each other to a
+    /// new pair that neither could reach alone.
     pub fn store(
         &self,
         tree: &Tree,
@@ -158,7 +163,14 @@ impl Configuration {
             .iter()
             .map(|(selector, _)| selector.clone())
             .collect();
-        self.remember(writes);
+
+        // A copy answers for the layers as they would be, so the
+        // tree is asked with the layers released.
+        let mut after = self.layers.read().clone();
+        record(&mut after, &writes);
+        tree.check_pairs(&selectors, |path| after.resolve(path))?;
+
+        self.remember(&writes);
         tree.resolve_matching(&selectors);
         Ok(())
     }
@@ -313,21 +325,9 @@ impl Configuration {
         }
     }
 
-    /// Records entries in both of a client's layers.
-    ///
-    /// The saved layer keeps a value across restarts. The API layer
-    /// keeps it in effect for this run whatever a file reload or an
-    /// environment variable says.
-    fn remember(&self, writes: Vec<(Selector, Value)>) {
-        {
-            let mut layers = self.layers.write();
-            for (selector, value) in writes {
-                layers
-                    .layer(Origin::Api)
-                    .set(selector.clone(), value.clone());
-                layers.layer(Origin::Saved).set(selector, value);
-            }
-        }
+    /// Records what a client wrote, and asks for it to be saved.
+    fn remember(&self, writes: &[(Selector, Value)]) {
+        record(&mut self.layers.write(), writes);
         self.save_requested.notify_one();
     }
 
@@ -371,6 +371,22 @@ impl Resolver for Configuration {
 
     fn keeps_member(&self, member: &Path) -> bool {
         self.layers.read().includes(member)
+    }
+}
+
+/// Records entries in both of a client's layers.
+///
+/// The saved layer keeps a value across restarts. The API layer
+/// keeps it in effect for this run whatever a file reload or an
+/// environment variable says.
+fn record(layers: &mut Layers, writes: &[(Selector, Value)]) {
+    for (selector, value) in writes {
+        layers
+            .layer(Origin::Api)
+            .set(selector.clone(), value.clone());
+        layers
+            .layer(Origin::Saved)
+            .set(selector.clone(), value.clone());
     }
 }
 
@@ -934,6 +950,280 @@ mod tests {
         configuration.reload(&tree).expect("a file that parses");
 
         assert_eq!(tree.render(&Path::root()), Some(json!({"boards": {}})));
+    }
+
+    /// The board most of the tests of a pair attach.
+    const BOARD: &str = "bitaxe-gamma-e2f5";
+
+    /// Attaches a minimum and a maximum voltage to a board's core
+    /// regulator, with a check that refuses a minimum above the
+    /// maximum.
+    fn attach_limits(sys: &Cursor, board: &str) -> (Setting<Option<f64>>, Setting<Option<f64>>) {
+        crate::testing::limits::attach_limits(
+            &sys.child("boards")
+                .child(board)
+                .child("regulators")
+                .child("core"),
+        )
+    }
+
+    /// Returns the selector of a board's minimum or maximum.
+    fn limit(board: &str, which: &str) -> Selector {
+        format!("/boards/{board}/regulators/core/target_{which}_voltage_v")
+            .parse()
+            .expect("a valid selector")
+    }
+
+    /// Returns one request that writes a board's minimum and
+    /// maximum.
+    fn limits(board: &str, minimum: f64, maximum: f64) -> Vec<(Selector, Value)> {
+        vec![
+            (limit(board, "min"), json!(minimum)),
+            (limit(board, "max"), json!(maximum)),
+        ]
+    }
+
+    /// A file setting the minimum and the maximum of each board.
+    fn a_file_of_limits(minimum: f64, maximum: f64) -> String {
+        format!(
+            "boards:\n  \"*\":\n    regulators:\n      core:\n        \
+             target_min_voltage_v: {minimum}\n        \
+             target_max_voltage_v: {maximum}\n"
+        )
+    }
+
+    /// Returns what the layers supply for a board's minimum and
+    /// maximum.
+    fn supplied(configuration: &Configuration, board: &str) -> [Option<Value>; 2] {
+        ["min", "max"].map(|which| {
+            let path = limit(board, which).as_path().expect("an exact selector");
+            configuration.resolve(&path).map(|(value, _)| value)
+        })
+    }
+
+    #[test]
+    fn a_pair_out_of_order_never_reaches_a_layer() {
+        let scratch = Scratch::new();
+        let configuration = load(&scratch);
+        let tree = Tree::new(configuration.clone());
+        let (minimum, maximum) = attach_limits(&tree.root(), BOARD);
+
+        let refused = configuration.store(&tree, limits(BOARD, 1.25, 1.1));
+
+        let refusals = refused.expect_err("the minimum is above the maximum");
+        assert!(matches!(
+            refusals.as_slice(),
+            [WriteError::RefusedTogether(..)]
+        ));
+        let reason = refusals[0].to_string();
+        assert!(reason.contains("above"), "{reason}");
+        assert!(
+            reason.contains(&limit(BOARD, "min").to_string()),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&limit(BOARD, "max").to_string()),
+            "{reason}"
+        );
+        assert_eq!((minimum.get(), maximum.get()), (None, None));
+        assert_eq!(supplied(&configuration, BOARD), [None, None]);
+    }
+
+    #[test]
+    fn one_request_moves_a_pair_past_its_old_values_in_either_direction() {
+        let scratch = Scratch::new();
+        let configuration = load(&scratch);
+        let tree = Tree::new(configuration.clone());
+        let (minimum, maximum) = attach_limits(&tree.root(), BOARD);
+        configuration
+            .store(&tree, limits(BOARD, 1.0, 1.1))
+            .expect("a pair in order");
+
+        // The new minimum is above the old maximum.
+        let raised = configuration.store(&tree, limits(BOARD, 1.2, 1.3));
+        let after_raising = (minimum.get(), maximum.get());
+
+        // The new maximum is below the old minimum.
+        let lowered = configuration.store(&tree, limits(BOARD, 1.0, 1.1));
+        let after_lowering = (minimum.get(), maximum.get());
+
+        assert!(raised.is_ok(), "{raised:?}");
+        assert_eq!(after_raising, (Some(1.2), Some(1.3)));
+        assert!(lowered.is_ok(), "{lowered:?}");
+        assert_eq!(after_lowering, (Some(1.0), Some(1.1)));
+    }
+
+    #[test]
+    fn a_write_to_one_member_that_would_put_the_pair_out_of_order_is_refused() {
+        let scratch = Scratch::new();
+        let configuration = load(&scratch);
+        let tree = Tree::new(configuration.clone());
+        let (minimum, maximum) = attach_limits(&tree.root(), BOARD);
+        write(&configuration, &tree, limit(BOARD, "max"), json!(1.1)).expect("a maximum alone");
+
+        let refused = write(&configuration, &tree, limit(BOARD, "min"), json!(1.2));
+
+        assert!(matches!(refused, Err(WriteError::RefusedTogether(..))));
+        assert_eq!((minimum.get(), maximum.get()), (None, Some(1.1)));
+        assert_eq!(supplied(&configuration, BOARD), [None, Some(json!(1.1))]);
+    }
+
+    #[test]
+    fn a_write_to_one_member_waits_for_a_write_to_the_other_before_it_is_checked() {
+        let scratch = Scratch::new();
+        let configuration = load(&scratch);
+        let tree = Tree::new(configuration.clone());
+        let core = tree
+            .root()
+            .child("boards")
+            .child(BOARD)
+            .child("regulators")
+            .child("core");
+        let minimum = core.setting("target_min_voltage_v", None::<f64>);
+        let maximum = core.setting("target_max_voltage_v", None::<f64>);
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (checking, has_checked) = std::sync::mpsc::channel();
+        core.check_pair(&minimum, &maximum, {
+            let armed = armed.clone();
+            move |minimum, maximum| {
+                if armed.load(Ordering::SeqCst) {
+                    let _ = checking.send(());
+                    // Long enough for a second write to finish, were
+                    // it not held back while this one is checked.
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                match (minimum, maximum) {
+                    (Some(minimum), Some(maximum)) if minimum > maximum => {
+                        Err("the minimum is above the maximum".to_string())
+                    }
+                    _ => Ok(()),
+                }
+            }
+        });
+        armed.store(true, Ordering::SeqCst);
+
+        let first = std::thread::spawn({
+            let (configuration, tree) = (configuration.clone(), tree.clone());
+            move || write(&configuration, &tree, limit(BOARD, "min"), json!(1.2))
+        });
+        has_checked.recv().expect("the first write is checked");
+        let second = write(&configuration, &tree, limit(BOARD, "max"), json!(1.1));
+        let first = first.join().expect("the first write finishes");
+
+        assert!(first.is_ok(), "{first:?}");
+        assert!(
+            matches!(second, Err(WriteError::RefusedTogether(..))),
+            "the second write is checked against the minimum before the first changes it: {second:?}"
+        );
+        assert_eq!((minimum.get(), maximum.get()), (Some(1.2), None));
+    }
+
+    #[test]
+    fn a_rule_that_would_put_the_pair_of_one_board_out_of_order_is_refused() {
+        let scratch = Scratch::new();
+        let configuration = load(&scratch);
+        let tree = Tree::new(configuration.clone());
+        let (capped, _) = attach_limits(&tree.root(), BOARD);
+        let (free, _) = attach_limits(&tree.root(), "bitaxe-gamma-0a1b");
+        write(&configuration, &tree, limit(BOARD, "max"), json!(1.1)).expect("a maximum alone");
+
+        let refused = write(&configuration, &tree, limit("*", "min"), json!(1.2));
+
+        assert!(matches!(
+            refused,
+            Err(WriteError::RefusedTogether(first, ..))
+                if Selector::from(&first) == limit(BOARD, "min")
+        ));
+        assert_eq!((capped.get(), free.get()), (None, None));
+        assert_eq!(
+            supplied(&configuration, "bitaxe-gamma-0a1b"),
+            [None, None],
+            "the rule reached no layer"
+        );
+    }
+
+    #[test]
+    fn a_pair_is_checked_on_the_entry_that_wins_over_a_rule() {
+        let scratch = Scratch::new();
+        let configuration = load(&scratch);
+        let tree = Tree::new(configuration.clone());
+        let (own, _) = attach_limits(&tree.root(), BOARD);
+        let (ruled, _) = attach_limits(&tree.root(), "bitaxe-gamma-0a1b");
+        configuration
+            .store(&tree, limits(BOARD, 1.0, 1.1))
+            .expect("a pair in order");
+
+        // The rule's minimum is above the first board's maximum,
+        // and that board's own minimum wins over the rule.
+        let taken = write(&configuration, &tree, limit("*", "min"), json!(1.2));
+
+        assert!(taken.is_ok(), "{taken:?}");
+        assert_eq!((own.get(), ruled.get()), (Some(1.0), Some(1.2)));
+    }
+
+    #[test]
+    fn a_reload_to_a_pair_out_of_order_returns_both_members_to_their_defaults() {
+        let scratch = Scratch::new();
+        scratch.config(&a_file_of_limits(1.0, 1.2));
+        let configuration = load(&scratch);
+        let tree = Tree::new(configuration.clone());
+        let (minimum, maximum) = attach_limits(&tree.root(), BOARD);
+        assert_eq!((minimum.get(), maximum.get()), (Some(1.0), Some(1.2)));
+
+        scratch.config(&a_file_of_limits(1.25, 1.1));
+        configuration.reload(&tree).expect("a file that parses");
+
+        assert_eq!((minimum.get(), maximum.get()), (None, None));
+        assert_eq!(
+            (minimum.origin(), maximum.origin()),
+            (Origin::Builtin, Origin::Builtin)
+        );
+    }
+
+    #[test]
+    fn a_reload_moves_a_pair_past_its_old_values_in_either_direction() {
+        let scratch = Scratch::new();
+        scratch.config(&a_file_of_limits(1.0, 1.1));
+        let configuration = load(&scratch);
+        let tree = Tree::new(configuration.clone());
+        let (minimum, maximum) = attach_limits(&tree.root(), BOARD);
+
+        // The new minimum is above the old maximum.
+        scratch.config(&a_file_of_limits(1.2, 1.3));
+        configuration.reload(&tree).expect("a file that parses");
+        let raised = (minimum.get(), maximum.get());
+
+        // The new maximum is below the old minimum.
+        scratch.config(&a_file_of_limits(1.0, 1.1));
+        configuration.reload(&tree).expect("a file that parses");
+        let lowered = (minimum.get(), maximum.get());
+
+        assert_eq!(raised, (Some(1.2), Some(1.3)));
+        assert_eq!(lowered, (Some(1.0), Some(1.1)));
+    }
+
+    #[test]
+    fn forgetting_what_covers_a_pair_out_of_order_returns_both_members_to_their_defaults() {
+        let scratch = Scratch::new();
+        scratch.config(&a_file_of_limits(1.25, 1.1));
+        let configuration = load(&scratch);
+        let tree = Tree::new(configuration.clone());
+        let (minimum, maximum) = attach_limits(&tree.root(), BOARD);
+        configuration
+            .store(&tree, limits(BOARD, 1.0, 1.2))
+            .expect("a pair in order");
+        assert_eq!((minimum.get(), maximum.get()), (Some(1.0), Some(1.2)));
+        let core: Selector = format!("/boards/{BOARD}/regulators/core")
+            .parse()
+            .expect("a valid selector");
+
+        assert!(configuration.forget(&tree, &core));
+
+        assert_eq!((minimum.get(), maximum.get()), (None, None));
+        assert_eq!(
+            (minimum.origin(), maximum.origin()),
+            (Origin::Builtin, Origin::Builtin)
+        );
     }
 
     #[test]

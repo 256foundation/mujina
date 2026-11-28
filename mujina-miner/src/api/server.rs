@@ -118,6 +118,8 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    use std::time::Duration;
+
     use super::*;
     use crate::api::commands::SchedulerCommand;
     use crate::api_client::types::SourceTelemetry;
@@ -482,6 +484,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_partial_document_with_a_pair_out_of_order_writes_nothing() {
+        let fixtures = build_test_router(MinerTelemetry::default());
+        let (minimum, maximum) = crate::testing::limits::attach_limits(
+            &fixtures
+                .systree
+                .child("boards")
+                .child("cpu-miner-0")
+                .child("regulators")
+                .child("core"),
+        );
+
+        let (status, body) = send(
+            fixtures.router.clone(),
+            "PATCH",
+            "/api/v0/boards/cpu-miner-0/regulators/core",
+            Some(json!({"target_min_voltage_v": 1.25, "target_max_voltage_v": 1.1})),
+        )
+        .await;
+
+        assert_eq!(status, 400);
+        assert!(
+            body.contains("the minimum, 1.25, is above the maximum, 1.1"),
+            "{body}"
+        );
+        assert!(
+            body.contains("/regulators/core/target_min_voltage_v"),
+            "{body}"
+        );
+        assert!(
+            body.contains("/regulators/core/target_max_voltage_v"),
+            "{body}"
+        );
+        assert_eq!((minimum.get(), maximum.get()), (None, None));
+    }
+
+    #[tokio::test]
     async fn a_partial_document_sent_to_a_leaf_is_its_value() {
         let fixtures = build_test_router(MinerTelemetry::default());
         let target = attach_a_board(&fixtures.systree);
@@ -548,6 +586,55 @@ mod tests {
         assert_eq!(rails["core"]["voltage_v"], 1.15);
         assert_eq!(target.get(), None);
         assert_eq!(missing, 404);
+    }
+
+    /// Claims a board whose setting drops the claim, from another
+    /// thread, while a write to the setting is checked.
+    fn claim_a_board_that_leaves_during_a_write(systree: &Cursor) {
+        let (board, claim) = systree.collection("boards").member("cpu-miner-0");
+        let (checking, has_checked) = std::sync::mpsc::channel();
+        board.child("regulators").child("core").setting_checked(
+            "target_voltage_v",
+            None::<f64>,
+            move |_| {
+                let _ = checking.send(());
+                // Long enough for the claim to wait on the tree, so
+                // it drops as soon as the check lets go.
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(())
+            },
+        );
+        std::thread::spawn(move || {
+            if has_checked.recv().is_ok() {
+                drop(claim);
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_board_leaves_answers_with_no_content() {
+        let put = build_test_router(MinerTelemetry::default());
+        claim_a_board_that_leaves_during_a_write(&put.systree);
+        let patch = build_test_router(MinerTelemetry::default());
+        claim_a_board_that_leaves_during_a_write(&patch.systree);
+
+        let put = send(
+            put.router.clone(),
+            "PUT",
+            "/api/v0/boards/cpu-miner-0/regulators/core/target_voltage_v",
+            Some(json!(1.2)),
+        )
+        .await;
+        let patch = send(
+            patch.router.clone(),
+            "PATCH",
+            "/api/v0/boards/cpu-miner-0/regulators",
+            Some(json!({"core": {"target_voltage_v": 1.2}})),
+        )
+        .await;
+
+        assert_eq!(put, (204.try_into().unwrap(), String::new()));
+        assert_eq!(patch, (204.try_into().unwrap(), String::new()));
     }
 
     #[tokio::test]

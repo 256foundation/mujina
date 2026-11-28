@@ -10,14 +10,16 @@ use thiserror::Error;
 
 use crate::tracing::prelude::*;
 
-use super::attribute::{Attribute, AttributeKind, ValueError};
+use super::attribute::{Attribute, AttributeKind, Candidate, SettingValue, ValueError};
 use super::cursor::Cursor;
 use super::guard::ReadGuard;
 use super::member::{Claim, MemberStatus};
+use super::pair::{self, Candidates, Pair};
 use super::path::Path;
 use super::render::{render_json, render_origins};
-use super::resolver::Resolver;
+use super::resolver::{Origin, Resolver};
 use super::selector::Selector;
+use super::setting::Setting;
 
 /// The tree of all named values in the miner.
 pub struct Tree {
@@ -32,6 +34,9 @@ pub(super) struct Contents {
     /// The members that stay only because an entry includes their
     /// key.
     kept: BTreeSet<Path>,
+
+    /// The checks over pairs of settings.
+    pairs: Vec<Pair>,
 }
 
 /// Error returned when a value cannot be written to a path.
@@ -46,6 +51,9 @@ pub enum WriteError {
     #[error("{0} refuses the value: {1}")]
     Refused(Path, #[source] ValueError),
 
+    #[error("{0} and {1} refuse their values together: {2}")]
+    RefusedTogether(Path, Path, String),
+
     #[error(
         "the path crosses the saved entry {0}: a name is a value in one and a branch in the other"
     )]
@@ -55,6 +63,12 @@ pub enum WriteError {
 /// All attributes, in path order, so a subtree occupies a
 /// contiguous range.
 pub(super) type AttributeMap = BTreeMap<Path, Arc<dyn Attribute>>;
+
+/// Attributes and pair checks removed from the tree.
+///
+/// The caller drops them after releasing the map, so their
+/// destructors do not run under the lock.
+type Removed = (Vec<Arc<dyn Attribute>>, Vec<Pair>);
 
 impl Tree {
     /// Creates an empty tree whose settings resolve through a resolver.
@@ -66,6 +80,7 @@ impl Tree {
             contents: RwLock::new(Contents {
                 attributes: AttributeMap::new(),
                 kept: BTreeSet::new(),
+                pairs: Vec::new(),
             }),
             resolver,
         })
@@ -115,7 +130,8 @@ impl Tree {
             && let Some(attribute) = attributes.get(path)
         {
             return attribute
-                .check_json(value)
+                .admit_json(value)
+                .map(drop)
                 .map_err(|e| WriteError::Refused(path.clone(), e));
         }
 
@@ -131,9 +147,52 @@ impl Tree {
             .filter(|(path, _)| selector.matches(path))
             .try_for_each(|(path, attribute)| {
                 attribute
-                    .check_json(value)
+                    .admit_json(value)
+                    .map(drop)
                     .map_err(|e| WriteError::Refused(path.clone(), e))
             })
+    }
+
+    /// Checks the pairs of settings a change to the layers would
+    /// reach, and stores nothing.
+    ///
+    /// The selectors are the entries the change writes, and `after`
+    /// answers as the layers would with the change in. Each setting
+    /// a selector matches is checked at the value it would then
+    /// take, which is its default where the setting rejects what
+    /// the layers would supply. A setting the change leaves alone
+    /// is checked at the value it has.
+    pub fn check_pairs(
+        &self,
+        selectors: &[Selector],
+        after: impl Fn(&Path) -> Option<(Value, Origin)>,
+    ) -> Result<(), Vec<WriteError>> {
+        let contents = self.hold_for_reading();
+        let attributes = &contents.attributes;
+        let pairs = &contents.pairs;
+
+        let candidates = pairs
+            .iter()
+            .flat_map(Pair::members)
+            .filter(|member| selectors.iter().any(|selector| selector.matches(member)))
+            .filter_map(|member| {
+                let candidate = Candidate::of(attributes.get(member)?.as_ref(), after(member));
+                Some((member.clone(), candidate.unwrap_or(Candidate::Default)))
+            })
+            .collect();
+
+        let refusals: Vec<_> = pair::refusals(pairs, &candidates)
+            .into_iter()
+            .map(|(pair, reason)| {
+                let [first, second] = pair.members().clone();
+                WriteError::RefusedTogether(first, second, reason)
+            })
+            .collect();
+        if refusals.is_empty() {
+            Ok(())
+        } else {
+            Err(refusals)
+        }
     }
 
     /// Reports whether a selector matches an attribute of `kind`.
@@ -197,34 +256,19 @@ impl Tree {
     }
 
     /// Rewrites the settings whose paths satisfy `names`.
+    ///
+    /// Each setting's value is worked out before any is stored, so
+    /// a check over a pair of them sees the new values together,
+    /// whatever order they come in.
     fn resolve(&self, names: impl Fn(&Path) -> bool) {
-        let settings: Vec<_> = {
-            let contents = self.hold_for_reading();
-            contents
-                .attributes
-                .iter()
-                .filter(|(path, attribute)| {
-                    attribute.kind() == AttributeKind::Setting && names(path)
-                })
-                .map(|(path, attribute)| (path.clone(), attribute.clone()))
-                .collect()
-        };
-
-        let mut changed = Vec::new();
         let mut contents = self.hold_for_writing();
-        for (path, attribute) in settings {
-            let stored = match self.resolver.resolve(&path) {
-                Some((value, origin)) => attribute.store_json(&value, origin),
-                None => Ok(attribute.reset()),
-            };
-            let stored = stored.unwrap_or_else(|e| {
-                warn!(%path, error = %e, "rejecting a configured value");
-                attribute.reset()
-            });
-            if stored {
-                changed.push(attribute);
-            }
-        }
+        let candidates = contents
+            .attributes
+            .iter()
+            .filter(|(path, attribute)| attribute.kind() == AttributeKind::Setting && names(path))
+            .map(|(path, setting)| (path.clone(), self.candidate(path, setting.as_ref())))
+            .collect();
+        let changed = self.settle(&contents, candidates);
 
         let removed = self.prune(&mut contents);
 
@@ -237,11 +281,45 @@ impl Tree {
         drop(removed);
     }
 
+    /// Returns the value a setting would take from the layers.
+    ///
+    /// A value the setting rejects gets a warning and gives the
+    /// default.
+    fn candidate(&self, path: &Path, setting: &dyn Attribute) -> Candidate {
+        Candidate::of(setting, self.resolver.resolve(path)).unwrap_or_else(|e| {
+            warn!(%path, error = %e, "rejecting a configured value");
+            Candidate::Default
+        })
+    }
+
+    /// Stores the candidates of a change, once the pairs it reaches
+    /// have checked them.
+    ///
+    /// A pair that refuses its values gets a warning, and both of
+    /// its settings take their defaults instead. Returns the attributes
+    /// whose values changed, for the caller to notify once it
+    /// releases the map.
+    fn settle(&self, contents: &Contents, mut candidates: Candidates) -> Vec<Arc<dyn Attribute>> {
+        for (pair, reason) in pair::refusals(&contents.pairs, &candidates) {
+            let [first, second] = pair.members().clone();
+            warn!(%first, %second, %reason, "rejecting configured values that conflict");
+            candidates.extend([(first, Candidate::Default), (second, Candidate::Default)]);
+        }
+
+        candidates
+            .into_iter()
+            .filter_map(|(path, candidate)| {
+                let attribute = contents.attributes.get(&path)?;
+                attribute.store(candidate).then(|| attribute.clone())
+            })
+            .collect()
+    }
+
     /// Removes each kept member that no entry includes any longer.
     ///
     /// Returns what it removed, for the caller to drop once it
     /// releases the map.
-    fn prune(&self, contents: &mut Contents) -> Vec<Arc<dyn Attribute>> {
+    fn prune(&self, contents: &mut Contents) -> Vec<Removed> {
         let gone: Vec<Path> = contents
             .kept
             .iter()
@@ -250,9 +328,9 @@ impl Tree {
             .collect();
 
         gone.iter()
-            .flat_map(|member| {
+            .map(|member| {
                 contents.kept.remove(member);
-                drain(&mut contents.attributes, member, |_| false)
+                self.drain(contents, member, |_| false)
             })
             .collect()
     }
@@ -272,10 +350,9 @@ impl Tree {
         let removed = {
             let mut contents = self.contents.write();
             contents.kept.remove(member);
-            let attributes = &mut contents.attributes;
-            let removed = drain(attributes, member, |_| false);
-            insert(attributes, member.clone(), marker);
-            insert(attributes, status_path, status);
+            let removed = self.drain(&mut contents, member, |_| false);
+            insert(&mut contents.attributes, member.clone(), marker);
+            insert(&mut contents.attributes, status_path, status);
             removed
         };
         drop(removed);
@@ -305,12 +382,12 @@ impl Tree {
             if self.resolver.keeps_member(member) {
                 contents.kept.insert(member.clone());
                 absent = claim.status().store(MemberStatus::Absent);
-                drain(&mut contents.attributes, member, |attribute| {
+                self.drain(&mut contents, member, |attribute| {
                     attribute.kind() != AttributeKind::Reported
                         || claim.kept().iter().any(|kept| same(kept, attribute))
                 })
             } else {
-                drain(&mut contents.attributes, member, |_| false)
+                self.drain(&mut contents, member, |_| false)
             }
         };
 
@@ -318,6 +395,42 @@ impl Tree {
             status.notify();
         }
         drop(removed);
+    }
+
+    /// Removes the attributes at or under a path that a test does
+    /// not keep, from the tree the caller has open.
+    ///
+    /// A pair that loses a setting goes with it. Returns what it
+    /// removed, so the caller drops it once it releases the map.
+    fn drain(
+        &self,
+        contents: &mut Contents,
+        prefix: &Path,
+        keep: impl Fn(&Arc<dyn Attribute>) -> bool,
+    ) -> Removed {
+        let Contents {
+            attributes, pairs, ..
+        } = contents;
+        let paths: Vec<Path> = attributes
+            .range(prefix..)
+            .take_while(|(path, _)| path.starts_with(prefix))
+            .filter(|(_, attribute)| !keep(attribute))
+            .map(|(path, _)| path.clone())
+            .collect();
+
+        let removed = paths
+            .iter()
+            .filter_map(|path| attributes.remove(path))
+            .collect();
+
+        let orphaned = pairs
+            .extract_if(.., |pair| {
+                let gone = |member| !attributes.contains_key(member);
+                pair.members().iter().any(gone)
+            })
+            .collect();
+
+        (removed, orphaned)
     }
 
     /// Inserts an attribute at a path, replacing any existing
@@ -333,13 +446,52 @@ impl Tree {
     /// the tree, so the setting cannot keep a value the layers no
     /// longer supply.
     pub(super) fn attach_setting(&self, path: Path, setting: Arc<dyn Attribute>) {
-        let mut contents = self.contents.write();
-        if let Some((value, origin)) = self.resolver.resolve(&path)
-            && let Err(e) = setting.store_json(&value, origin)
-        {
-            warn!(%path, error = %e, "rejecting a configured value");
+        let changed = {
+            let mut contents = self.contents.write();
+            let candidate = self.candidate(&path, setting.as_ref());
+            insert(&mut contents.attributes, path.clone(), setting);
+            self.settle(&contents, Candidates::from([(path, candidate)]))
+        };
+        for attribute in changed {
+            attribute.notify();
         }
-        insert(&mut contents.attributes, path, setting);
+    }
+
+    /// Registers a check over two settings, and runs it on the
+    /// values they have.
+    ///
+    /// The settings resolved as they attached, before any check saw
+    /// the two together, so a pair the check refuses gets a warning
+    /// and both settings take their defaults. The pair lives as
+    /// long as its settings. It goes with the first of them to
+    /// leave the tree.
+    pub(super) fn attach_pair<A: SettingValue, B: SettingValue>(
+        &self,
+        first: &Setting<A>,
+        second: &Setting<B>,
+        check: impl Fn(&A, &B) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        let changed: Vec<_> = {
+            let mut contents = self.contents.write();
+            let pair = Pair::new(first.clone(), second.clone(), check);
+            let refused = pair.check(&Candidates::new());
+            contents.pairs.push(pair);
+
+            match refused {
+                Ok(()) => Vec::new(),
+                Err(reason) => {
+                    let (first_at, second_at) = (first.path(), second.path());
+                    warn!(%first_at, %second_at, %reason, "rejecting configured values that conflict");
+                    [first.erased(), second.erased()]
+                        .into_iter()
+                        .filter(|setting| setting.store(Candidate::Default))
+                        .collect()
+                }
+            }
+        };
+        for attribute in changed {
+            attribute.notify();
+        }
     }
 
     /// Acquires the read lock on the tree.
@@ -387,28 +539,6 @@ pub(super) fn crosses(attributes: &AttributeMap, path: &Path) -> bool {
     });
 
     beneath || above
-}
-
-/// Removes the attributes at or under a path that a test does not
-/// keep, from the map the caller holds open.
-///
-/// Returns them, so the caller drops them once it releases the map.
-fn drain(
-    attributes: &mut AttributeMap,
-    prefix: &Path,
-    keep: impl Fn(&Arc<dyn Attribute>) -> bool,
-) -> Vec<Arc<dyn Attribute>> {
-    let paths: Vec<Path> = attributes
-        .range(prefix..)
-        .take_while(|(path, _)| path.starts_with(prefix))
-        .filter(|(_, attribute)| !keep(attribute))
-        .map(|(path, _)| path.clone())
-        .collect();
-
-    paths
-        .iter()
-        .filter_map(|path| attributes.remove(path))
-        .collect()
 }
 
 /// Reports whether two handles reach the same attribute.
