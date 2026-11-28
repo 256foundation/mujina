@@ -6,11 +6,12 @@
 //! includes the member's own key. The member then stays, absent,
 //! with its settings, until no entry includes the key.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use super::attribute::{Attribute, AttributeKind, AttributeValue, Report, ValueError};
+use super::attribute::{Attribute, AttributeKind, AttributeValue, Candidate, Report, ValueError};
 use super::cursor::Cursor;
 use super::resolver::Origin;
 use super::tree::Tree;
@@ -83,21 +84,14 @@ impl Attribute for Marker {
         None
     }
 
-    fn store_json(&self, _value: &Value, _origin: Origin) -> Result<bool, ValueError> {
+    fn admit_json(&self, _value: &Value) -> Result<Box<dyn Any>, ValueError> {
         Err(match self {
             Self::Collection => ValueError::Collection,
             Self::Member => ValueError::Member,
         })
     }
 
-    fn check_json(&self, _value: &Value) -> Result<(), ValueError> {
-        Err(match self {
-            Self::Collection => ValueError::Collection,
-            Self::Member => ValueError::Member,
-        })
-    }
-
-    fn reset(&self) -> bool {
+    fn store(&self, _candidate: Candidate) -> bool {
         false
     }
 }

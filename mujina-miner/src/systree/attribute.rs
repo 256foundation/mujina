@@ -1,5 +1,6 @@
 //! Attributes that store single values and handles that reference them.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -128,27 +129,59 @@ pub(super) trait Attribute: Send + Sync {
     /// Returns the layer the current value came from, for a setting.
     fn origin(&self) -> Option<Origin>;
 
-    /// Stores a value that arrived as JSON, from a layer or a client.
+    /// Parses and validates a JSON value without storing it.
     ///
-    /// Validates before storing, so a rejected value never enters the
-    /// tree. Returns whether the value changed, which tells the write
-    /// guard whether subscribers are owed a wakeup. A reported
-    /// attribute rejects every call.
-    fn store_json(&self, value: &Value, origin: Origin) -> Result<bool, ValueError>;
+    /// Returns the value with its type erased, as a candidate for
+    /// [`store`](Self::store). A caller can also check each attribute
+    /// a rule matches before writing to any of them. A reported
+    /// attribute rejects each call.
+    fn admit_json(&self, value: &Value) -> Result<Box<dyn Any>, ValueError>;
 
-    /// Checks a value that arrived as JSON, and stores nothing.
+    /// Stores the value a setting was found to take.
     ///
-    /// Answers as [`store_json`](Self::store_json) would for the
-    /// same value, so a caller can ask every attribute a rule names
-    /// before it writes to any of them.
-    fn check_json(&self, value: &Value) -> Result<(), ValueError>;
+    /// Validation comes first, in [`admit_json`](Self::admit_json),
+    /// so a rejected value never enters the tree. Returns whether
+    /// the value changed, which tells the caller whether
+    /// subscribers are owed a wakeup. A reported attribute stores
+    /// nothing.
+    fn store(&self, candidate: Candidate) -> bool;
+}
 
-    /// Returns a setting to its compiled default.
+/// The value a setting would take in a change, before it is stored.
+///
+/// A change works out a candidate for each setting it reaches. It
+/// stores them only after the checks over pairs of settings have
+/// seen them together.
+pub(super) enum Candidate {
+    /// A value a layer supplies and the setting accepts, with the
+    /// layer it came from.
+    Supplied(Box<dyn Any>, Origin),
+
+    /// The compiled default.
     ///
-    /// Called when no layer supplies the path any longer, which is
-    /// what makes a delete of a saved entry uncover the default
-    /// beneath it. Returns whether the value changed.
-    fn reset(&self) -> bool;
+    /// A setting takes the default when no layer supplies its path, so
+    /// deleting a saved entry exposes the default beneath it. It also
+    /// takes the default in place of a value that it rejects, or that
+    /// a check over its pair rejects.
+    Default,
+}
+
+impl Candidate {
+    /// Returns the value a setting would take from what the layers
+    /// supply for its path.
+    ///
+    /// The error gives the reason the setting rejects the value, and
+    /// the caller decides whether to log a warning before falling back
+    /// to the default.
+    pub(super) fn of(
+        setting: &dyn Attribute,
+        supplied: Option<(Value, Origin)>,
+    ) -> Result<Self, ValueError> {
+        match supplied {
+            Some((value, origin)) => Ok(Self::Supplied(setting.admit_json(&value)?, origin)),
+            None => Ok(Self::Default),
+        }
+    }
 }
 
 impl<T: AttributeValue> Report<T> {
@@ -227,15 +260,11 @@ impl<T: AttributeValue> Attribute for watch::Sender<T> {
         None
     }
 
-    fn store_json(&self, _value: &Value, _origin: Origin) -> Result<bool, ValueError> {
+    fn admit_json(&self, _value: &Value) -> Result<Box<dyn Any>, ValueError> {
         Err(ValueError::Reported)
     }
 
-    fn check_json(&self, _value: &Value) -> Result<(), ValueError> {
-        Err(ValueError::Reported)
-    }
-
-    fn reset(&self) -> bool {
+    fn store(&self, _candidate: Candidate) -> bool {
         false
     }
 }

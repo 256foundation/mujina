@@ -16,14 +16,14 @@ pub struct Entry {
 }
 
 /// One configuration layer and its entries.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Layer {
     origin: Origin,
     entries: Vec<Entry>,
 }
 
 /// The layers, ordered lowest to highest.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Layers {
     layers: Vec<Layer>,
 }
