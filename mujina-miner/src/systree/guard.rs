@@ -5,6 +5,7 @@ use std::sync::Arc;
 use parking_lot::{RwLockReadGuard, RwLockWriteGuard};
 
 use super::attribute::{Attribute, AttributeValue, Report};
+use super::fault::Fault;
 use super::tree::{AttributeMap, Contents, Tree};
 
 /// Guard that keeps the tree locked for writing.
@@ -40,6 +41,11 @@ impl WriteGuard<'_> {
         if let Some(unwoken) = attribute.store(value) {
             self.changed.push(unwoken);
         }
+    }
+
+    /// Raises a fault for a reason, and marks its member faulted.
+    pub fn raise<T: AttributeValue>(&mut self, fault: &Fault<T>, reason: T) {
+        self.changed.extend(fault.set(Some(reason)));
     }
 
     /// Reads the current value of an attribute, including any writes

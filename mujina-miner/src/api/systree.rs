@@ -86,6 +86,9 @@ fn render(state: &SharedState, path: &Path, query: ReadQuery) -> Result<Json<Val
 
 /// Replaces the value at a path, and keeps it across restarts.
 ///
+/// A fault takes only null, which clears it, and the daemon does
+/// not keep that write.
+///
 /// A path containing a `*` is a standing rule that applies to all
 /// matching attributes, including attributes created later. The
 /// response lists the value at each attribute the rule matched,

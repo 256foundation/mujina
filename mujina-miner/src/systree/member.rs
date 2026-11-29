@@ -101,9 +101,10 @@ impl Attribute for Marker {
 /// Dropping the claim ends the member. Its attributes leave the
 /// tree, unless a configuration entry includes the member's key.
 /// Then the member stays with any kept reports, its settings, and
-/// its status, which reads absent, while its other reports leave. A
-/// later claim on the same key clears what an earlier one left, and
-/// the earlier claim's drop then changes nothing.
+/// its status, which reads absent, while its other reports and its
+/// fault leave. A later claim on the same key clears what an
+/// earlier one left, and the earlier claim's drop then changes
+/// nothing.
 pub struct Claim {
     tree: Arc<Tree>,
     member: Cursor,
