@@ -119,8 +119,8 @@ impl Tree {
     /// can name attributes that do not exist yet, so passing
     /// promises nothing about them. It does keep out a value that an
     /// attribute here now refuses, and a rule for a value the daemon
-    /// reports. Either kind of selector is refused where it matches a
-    /// branch that attributes lie under.
+    /// reports or for a fault. Either kind of selector is refused
+    /// where it matches a branch that attributes lie under.
     pub fn check(&self, selector: &Selector, value: &Value) -> Result<(), WriteError> {
         let contents = self.hold_for_reading();
         let attributes = &contents.attributes;
@@ -146,10 +146,13 @@ impl Tree {
             .iter()
             .filter(|(path, _)| selector.matches(path))
             .try_for_each(|(path, attribute)| {
-                attribute
-                    .admit_json(value)
-                    .map(drop)
-                    .map_err(|e| WriteError::Refused(path.clone(), e))
+                // A rule stands for attributes yet to come, and a
+                // clear is for one fault as it is now.
+                let admitted = match attribute.kind() {
+                    AttributeKind::Fault => Err(ValueError::ClearOnly),
+                    _ => attribute.admit_json(value).map(drop),
+                };
+                admitted.map_err(|e| WriteError::Refused(path.clone(), e))
             })
     }
 
@@ -203,6 +206,19 @@ impl Tree {
             .any(|(path, attribute)| attribute.kind() == kind && selector.matches(path))
     }
 
+    /// Reports whether a selector is the path of a fault.
+    ///
+    /// A write there is a client's clear. It is not configuration,
+    /// so the caller keeps it out of the layers.
+    pub fn is_fault(&self, selector: &Selector) -> bool {
+        selector.as_path().is_some_and(|path| {
+            self.hold_for_reading()
+                .attributes
+                .get(&path)
+                .is_some_and(|attribute| attribute.kind() == AttributeKind::Fault)
+        })
+    }
+
     /// Returns the value of each attribute matched by `selector`,
     /// keyed by full path.
     ///
@@ -253,6 +269,30 @@ impl Tree {
     /// paths it touched, so all settings resolve again.
     pub fn resolve_all(&self) {
         self.resolve(|_| true);
+    }
+
+    /// Clears the fault at each selector, as a client's write of
+    /// null asks.
+    ///
+    /// Call it once [`check`](Self::check) has passed each write.
+    /// The status of the fault's member changes in the same write,
+    /// so a render shows both changed or neither.
+    pub fn clear_faults(&self, faults: &[Selector]) {
+        let changed: Vec<_> = {
+            let contents = self.hold_for_writing();
+            faults
+                .iter()
+                .filter_map(Selector::as_path)
+                .filter_map(|path| contents.attributes.get(&path).cloned())
+                .flat_map(|fault| fault.clear())
+                .collect()
+        };
+
+        // Release the tree before waking subscribers, so one that
+        // reads on wake does not block on this write.
+        for attribute in changed {
+            attribute.notify();
+        }
     }
 
     /// Rewrites the settings whose paths satisfy `names`.
@@ -364,7 +404,7 @@ impl Tree {
     /// nothing. Otherwise the member's attributes leave the tree,
     /// unless an entry includes the member's key. Then the member
     /// keeps its kept reports, its settings, and its markers, and its
-    /// status reads absent.
+    /// status reads absent. Its fault leaves with its reports.
     pub(super) fn release(&self, claim: &Claim) {
         let member = claim.member().path();
         let mut absent = None;
@@ -383,8 +423,11 @@ impl Tree {
                 contents.kept.insert(member.clone());
                 absent = claim.status().store(MemberStatus::Absent);
                 self.drain(&mut contents, member, |attribute| {
-                    attribute.kind() != AttributeKind::Reported
-                        || claim.kept().iter().any(|kept| same(kept, attribute))
+                    let reported = matches!(
+                        attribute.kind(),
+                        AttributeKind::Reported | AttributeKind::Fault
+                    );
+                    !reported || claim.kept().iter().any(|kept| same(kept, attribute))
                 })
             } else {
                 self.drain(&mut contents, member, |_| false)

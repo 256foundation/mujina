@@ -1205,3 +1205,208 @@ fn a_kept_member_keeps_the_check_over_its_settings() {
 
     assert_eq!((minimum.get(), maximum.get()), (None, None));
 }
+
+/// The reason the tests raise a fault for.
+const OVER_TEMPERATURE: &str = "over_temperature";
+
+/// Claims a member that can fail, and returns its claim and its
+/// fault.
+fn claim_with_fault(boards: &Cursor, key: &str) -> (Claim, Fault<String>) {
+    let (board, claim) = boards.member(key);
+    let fault = board.fault("fault", claim.status());
+    (claim, fault)
+}
+
+/// Raises a fault as a component does.
+fn raise(root: &Cursor, fault: &Fault<String>) {
+    root.write().raise(fault, OVER_TEMPERATURE.to_string());
+}
+
+#[test]
+fn a_raise_marks_the_member_faulted_in_the_same_write() {
+    let root = root();
+    let boards = root.collection("boards");
+    let (claim, fault) = claim_with_fault(&boards, "x");
+    let before = boards.render_json();
+
+    let mut group = root.write();
+    group.raise(&fault, OVER_TEMPERATURE.to_string());
+    let status_in_the_group = group.get(claim.status());
+    drop(group);
+
+    assert_eq!(
+        before,
+        Some(json!({"x": {"fault": null, "status": "present"}}))
+    );
+    assert_eq!(status_in_the_group, MemberStatus::Faulted);
+    assert_eq!(fault.get(), Some(OVER_TEMPERATURE.to_string()));
+    assert_eq!(
+        boards.render_json(),
+        Some(json!({"x": {"fault": OVER_TEMPERATURE, "status": "faulted"}}))
+    );
+}
+
+#[test]
+fn a_write_of_null_by_a_client_clears_a_fault() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    let boards = tree.root().collection("boards");
+    let (_claim, fault) = claim_with_fault(&boards, "x");
+    raise(&tree.root(), &fault);
+
+    let checked = tree.check(&rule("/boards/x/fault"), &Value::Null);
+    tree.clear_faults(&[rule("/boards/x/fault")]);
+
+    assert!(checked.is_ok(), "{checked:?}");
+    assert_eq!(fault.get(), None);
+    assert_eq!(
+        boards.render_json(),
+        Some(json!({"x": {"fault": null, "status": "present"}}))
+    );
+}
+
+#[test]
+fn a_fault_refuses_a_value_other_than_null() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    let boards = tree.root().collection("boards");
+    let (_claim, _fault) = claim_with_fault(&boards, "x");
+
+    for value in [json!(OVER_TEMPERATURE), json!(0), json!(false)] {
+        let refused = tree.check(&rule("/boards/x/fault"), &value);
+
+        assert!(
+            matches!(refused, Err(WriteError::Refused(_, ValueError::ClearOnly))),
+            "{value} gave {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_check_that_refuses_a_clear_gives_its_reason() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    let (board, claim) = tree.root().collection("boards").member("x");
+    let fault: Fault<String> = board.fault_checked("fault", claim.status(), || {
+        Err("the chip is still hot".to_string())
+    });
+    raise(&tree.root(), &fault);
+
+    let refused = tree.check(&rule("/boards/x/fault"), &Value::Null);
+
+    assert!(
+        matches!(
+            &refused,
+            Err(WriteError::Refused(_, ValueError::Rejected(reason)))
+                if reason == "the chip is still hot"
+        ),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_clear_of_a_fault_that_is_not_set_skips_its_check_and_changes_nothing() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    let (board, claim) = tree.root().collection("boards").member("x");
+    let fault: Fault<String> = board.fault_checked("fault", claim.status(), || {
+        Err("the chip is still hot".to_string())
+    });
+    let on_fault = fault.subscribe();
+    let on_status = claim.status().subscribe();
+
+    let checked = tree.check(&rule("/boards/x/fault"), &Value::Null);
+    tree.clear_faults(&[rule("/boards/x/fault")]);
+
+    assert!(checked.is_ok(), "{checked:?}");
+    assert!(!on_fault.has_changed().expect("the attribute is alive"));
+    assert!(!on_status.has_changed().expect("the attribute is alive"));
+    assert_eq!(
+        (fault.get(), claim.status().get()),
+        (None, MemberStatus::Present)
+    );
+}
+
+#[test]
+fn a_rule_that_reaches_a_fault_is_refused() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    let boards = tree.root().collection("boards");
+    let (_claim, _fault) = claim_with_fault(&boards, "x");
+
+    let refused = tree.check(&rule("/boards/*/fault"), &Value::Null);
+
+    assert!(
+        matches!(
+            &refused,
+            Err(WriteError::Refused(at, ValueError::ClearOnly))
+                if *at == path("/boards/x/fault")
+        ),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_raise_and_a_clear_by_a_client_each_wake_the_subscribers_of_the_fault_and_of_the_status() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    let boards = tree.root().collection("boards");
+    let (claim, fault) = claim_with_fault(&boards, "x");
+    let mut on_fault = fault.subscribe();
+    let mut on_status = claim.status().subscribe();
+
+    raise(&tree.root(), &fault);
+    let raised = (
+        on_fault.has_changed().expect("the attribute is alive"),
+        on_status.has_changed().expect("the attribute is alive"),
+    );
+    on_fault.mark_unchanged();
+    on_status.mark_unchanged();
+    tree.clear_faults(&[rule("/boards/x/fault")]);
+
+    assert_eq!(raised, (true, true));
+    assert!(on_fault.has_changed().expect("the attribute is alive"));
+    assert!(on_status.has_changed().expect("the attribute is alive"));
+    assert_eq!(*on_fault.borrow(), None);
+}
+
+#[test]
+fn a_clear_by_a_client_waits_for_a_reader_and_changes_the_fault_with_the_status() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    let root = tree.root();
+    let (claim, fault) = claim_with_fault(&root.collection("boards"), "x");
+    raise(&root, &fault);
+    let reading = root.read();
+
+    let clear = thread::spawn({
+        let tree = tree.clone();
+        move || tree.clear_faults(&[rule("/boards/x/fault")])
+    });
+
+    // Long enough for the clear to finish, if the reader did not
+    // block it.
+    thread::sleep(Duration::from_millis(50));
+    let during = (fault.get(), reading.get(claim.status()));
+    drop(reading);
+    clear.join().expect("the clear finished");
+
+    assert_eq!(
+        during,
+        (Some(OVER_TEMPERATURE.to_string()), MemberStatus::Faulted)
+    );
+    assert_eq!(
+        (fault.get(), claim.status().get()),
+        (None, MemberStatus::Present)
+    );
+}
+
+#[test]
+fn a_kept_member_loses_its_fault() {
+    let tree = tree_over(Layers::holding("/boards/x/target_voltage_v", json!(1.2)));
+    let boards = tree.root().collection("boards");
+    let (board, claim) = boards.member("x");
+    board.setting("target_voltage", None::<Volts>);
+    let fault: Fault<String> = board.fault("fault", claim.status());
+    raise(&tree.root(), &fault);
+
+    drop(claim);
+
+    assert_eq!(
+        boards.render_json(),
+        Some(json!({"x": {"status": "absent", "target_voltage_v": 1.2}}))
+    );
+}

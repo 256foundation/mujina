@@ -73,6 +73,9 @@ pub enum ValueError {
     #[error("the daemon reports this value, so a client cannot set it")]
     Reported,
 
+    #[error("a client can only clear this value, by writing null to its path")]
+    ClearOnly,
+
     #[error("this is a collection of members, not a value")]
     Collection,
 
@@ -81,6 +84,9 @@ pub enum ValueError {
 }
 
 /// Kind of value an attribute stores, or the branch it marks.
+///
+/// MIP-0001 defines reported and setting attributes. A fault is a
+/// third kind, which the daemon reports and a client may clear.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttributeKind {
     /// Value that the daemon measures or computes and clients read.
@@ -88,6 +94,12 @@ pub enum AttributeKind {
 
     /// Value that clients set and the daemon obeys.
     Setting,
+
+    /// Fault that the daemon raises and a client clears by writing
+    /// null.
+    ///
+    /// The daemon does not save the clear.
+    Fault,
 
     /// Marker for a collection branch, with no value.
     Collection,
@@ -134,7 +146,8 @@ pub(super) trait Attribute: Send + Sync {
     /// Returns the value with its type erased, as a candidate for
     /// [`store`](Self::store). A caller can also check each attribute
     /// a rule matches before writing to any of them. A reported
-    /// attribute rejects each call.
+    /// attribute rejects each call. A fault admits only null, which
+    /// clears it, and runs its check while the fault is set.
     fn admit_json(&self, value: &Value) -> Result<Box<dyn Any>, ValueError>;
 
     /// Stores the value a setting was found to take.
@@ -145,6 +158,17 @@ pub(super) trait Attribute: Send + Sync {
     /// subscribers are owed a wakeup. A reported attribute stores
     /// nothing.
     fn store(&self, candidate: Candidate) -> bool;
+
+    /// Clears a fault for a client null write without notifying
+    /// subscribers.
+    ///
+    /// Returns the attributes whose values changed, for the caller
+    /// to notify once it releases the map. They are the fault and
+    /// the status of its member. An attribute of another kind
+    /// changes nothing.
+    fn clear(self: Arc<Self>) -> Vec<Arc<dyn Attribute>> {
+        Vec::new()
+    }
 }
 
 /// The value a setting would take in a change, before it is stored.

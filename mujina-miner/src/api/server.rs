@@ -124,7 +124,7 @@ mod tests {
     use crate::api::commands::SchedulerCommand;
     use crate::api_client::types::SourceTelemetry;
     use crate::config::{Configuration, Location};
-    use crate::systree::{Cursor, Origin, Setting, within};
+    use crate::systree::{Claim, Cursor, Fault, MemberStatus, Origin, Setting, within};
     use serde_json::{Value, json};
 
     /// Test fixtures returned by the router builder.
@@ -970,6 +970,174 @@ mod tests {
             "the refusal names the entry: {body}"
         );
         assert_eq!(target.get(), None);
+    }
+
+    /// A board that has failed, in the router's tree.
+    struct FaultedBoard {
+        claim: Claim,
+        fault: Fault<String>,
+        target: Setting<Option<f64>>,
+    }
+
+    /// The URL of the board that [`claim_a_faulted_board`] claims.
+    const FAULTED_BOARD: &str = "/api/v0/boards/cpu-miner-0";
+
+    /// Why a board that is still hot refuses a client's clear.
+    const STILL_HOT: &str = "the chip is still at 90 C";
+
+    /// Claims a board with one setting, and raises its fault. A
+    /// board that is still hot refuses a client's clear.
+    fn claim_a_faulted_board(systree: &Cursor, still_hot: bool) -> FaultedBoard {
+        let (board, claim) = systree.collection("boards").member("cpu-miner-0");
+        let target = board.child("regulators").child("core").setting_checked(
+            "target_voltage_v",
+            None,
+            within(1.0..=1.3),
+        );
+        let fault = board.fault_checked("fault", claim.status(), move || {
+            if still_hot {
+                Err(STILL_HOT.to_string())
+            } else {
+                Ok(())
+            }
+        });
+        board.write().raise(&fault, "over_temperature".to_string());
+
+        FaultedBoard {
+            claim,
+            fault,
+            target,
+        }
+    }
+
+    impl FaultedBoard {
+        /// Returns the fault and the status together.
+        fn state(&self) -> (Option<String>, MemberStatus) {
+            (self.fault.get(), self.claim.status().get())
+        }
+
+        /// Returns the state the board was claimed in.
+        fn faulted() -> (Option<String>, MemberStatus) {
+            (Some("over_temperature".to_string()), MemberStatus::Faulted)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_board_that_failed_reads_faulted_with_the_reason() {
+        let fixtures = build_test_router(MinerTelemetry::default());
+        let _board = claim_a_faulted_board(&fixtures.systree, false);
+
+        let (status, body) = get(fixtures.router.clone(), FAULTED_BOARD).await;
+
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({
+                "fault": "over_temperature",
+                "status": "faulted",
+                "regulators": {"core": {"target_voltage_v": null}},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_put_of_null_clears_a_fault_and_the_board_reads_present() {
+        let fixtures = build_test_router(MinerTelemetry::default());
+        let board = claim_a_faulted_board(&fixtures.systree, false);
+
+        let (status, body) = send(
+            fixtures.router.clone(),
+            "PUT",
+            &format!("{FAULTED_BOARD}/fault"),
+            Some(Value::Null),
+        )
+        .await;
+
+        assert_eq!(status, 200);
+        assert_eq!(body, "null");
+        assert_eq!(board.state(), (None, MemberStatus::Present));
+        let (_status, body) = get(fixtures.router.clone(), FAULTED_BOARD).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({
+                "fault": null,
+                "status": "present",
+                "regulators": {"core": {"target_voltage_v": null}},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partial_document_writes_a_setting_and_clears_a_fault() {
+        let fixtures = build_test_router(MinerTelemetry::default());
+        let board = claim_a_faulted_board(&fixtures.systree, false);
+
+        let (status, body) = send(
+            fixtures.router.clone(),
+            "PATCH",
+            FAULTED_BOARD,
+            Some(json!({
+                "fault": null,
+                "regulators": {"core": {"target_voltage_v": 1.2}},
+            })),
+        )
+        .await;
+
+        assert_eq!(status, 200);
+        assert_eq!(board.target.get(), Some(1.2));
+        assert_eq!(board.state(), (None, MemberStatus::Present));
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({
+                "fault": null,
+                "status": "present",
+                "regulators": {"core": {"target_voltage_v": 1.2}},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partial_document_with_a_refused_value_clears_nothing() {
+        let fixtures = build_test_router(MinerTelemetry::default());
+        let board = claim_a_faulted_board(&fixtures.systree, false);
+
+        let (status, body) = send(
+            fixtures.router.clone(),
+            "PATCH",
+            FAULTED_BOARD,
+            Some(json!({
+                "fault": null,
+                "regulators": {"core": {"target_voltage_v": 2.0}},
+            })),
+        )
+        .await;
+
+        assert_eq!(status, 400);
+        assert!(body.contains("/regulators/core/target_voltage_v"), "{body}");
+        assert_eq!(board.state(), FaultedBoard::faulted());
+        assert_eq!(board.target.get(), None);
+    }
+
+    #[tokio::test]
+    async fn a_partial_document_with_a_refused_clear_writes_nothing() {
+        let fixtures = build_test_router(MinerTelemetry::default());
+        let board = claim_a_faulted_board(&fixtures.systree, true);
+
+        let (status, body) = send(
+            fixtures.router.clone(),
+            "PATCH",
+            FAULTED_BOARD,
+            Some(json!({
+                "fault": null,
+                "regulators": {"core": {"target_voltage_v": 1.2}},
+            })),
+        )
+        .await;
+
+        assert_eq!(status, 400);
+        assert!(body.contains(STILL_HOT), "{body}");
+        assert_eq!(board.target.get(), None);
+        assert_eq!(board.state(), FaultedBoard::faulted());
     }
 
     #[tokio::test]

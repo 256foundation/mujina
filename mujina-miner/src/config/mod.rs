@@ -67,8 +67,10 @@ pub struct Unused {
     /// The layer the entry is in.
     pub origin: Origin,
 
-    /// Whether the entry is for a value the daemon reports. Such an
-    /// entry is a mistake. Any other may be waiting for a board.
+    /// Whether the entry targets a reported value or fault.
+    ///
+    /// Such an entry is a mistake; other unused entries may be waiting
+    /// for a board to attach.
     pub reported: bool,
 }
 
@@ -144,6 +146,11 @@ impl Configuration {
     /// both would take with all the writes in. One request
     /// can therefore move two settings that limit each other to a
     /// new pair that neither could reach alone.
+    ///
+    /// A write of null to a fault clears it. The clear is checked
+    /// with the other writes of its request and refused with them,
+    /// but it is not configuration. It goes to the tree and to no
+    /// layer, so it is never saved.
     pub fn store(
         &self,
         tree: &Tree,
@@ -159,6 +166,11 @@ impl Configuration {
             return Err(refusals);
         }
 
+        let (clears, writes): (Vec<_>, Vec<_>) = writes
+            .into_iter()
+            .partition(|(selector, _)| tree.is_fault(selector));
+        let faults: Vec<_> = clears.into_iter().map(|(fault, _)| fault).collect();
+
         let selectors: Vec<_> = writes
             .iter()
             .map(|(selector, _)| selector.clone())
@@ -170,8 +182,13 @@ impl Configuration {
         record(&mut after, &writes);
         tree.check_pairs(&selectors, |path| after.resolve(path))?;
 
-        self.remember(&writes);
-        tree.resolve_matching(&selectors);
+        // A request that only clears faults changes no layer, and
+        // so leaves the saved file alone.
+        if !writes.is_empty() {
+            self.remember(&writes);
+            tree.resolve_matching(&selectors);
+        }
+        tree.clear_faults(&faults);
         Ok(())
     }
 
@@ -276,7 +293,9 @@ impl Configuration {
             .into_iter()
             .filter(|(_, selector)| !tree.names(selector, AttributeKind::Setting))
             .map(|(origin, selector)| Unused {
-                reported: tree.names(&selector, AttributeKind::Reported),
+                reported: [AttributeKind::Reported, AttributeKind::Fault]
+                    .into_iter()
+                    .any(|kind| tree.names(&selector, kind)),
                 selector,
                 origin,
             })
@@ -446,7 +465,7 @@ mod tests {
 
     use serde_json::json;
 
-    use crate::systree::{Cursor, Origin, Setting, Tree, within};
+    use crate::systree::{Cursor, Fault, Origin, Setting, Tree, within};
 
     use super::*;
 
@@ -1224,6 +1243,93 @@ mod tests {
             (minimum.origin(), maximum.origin()),
             (Origin::Builtin, Origin::Builtin)
         );
+    }
+
+    /// Claims the board the test files name, with the setting they
+    /// name, and raises its fault.
+    fn claim_faulted_board(tree: &Arc<Tree>) -> (crate::systree::Claim, Fault<String>) {
+        let boards = tree.root().collection("boards");
+        let (board, claim) = boards.member(BOARD);
+        board.child("regulators").child("core").setting_checked(
+            "target_voltage_v",
+            None,
+            within(1.0..=1.3),
+        );
+        let fault = board.fault("fault", claim.status());
+        board.write().raise(&fault, "over_temperature".to_string());
+        (claim, fault)
+    }
+
+    /// The path that board's fault lives at.
+    fn fault() -> Selector {
+        format!("/boards/{BOARD}/fault")
+            .parse()
+            .expect("a valid selector")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_clear_of_a_fault_reaches_no_layer_and_is_not_saved() {
+        let scratch = Scratch::new();
+        let configuration = load(&scratch);
+        let tree = Tree::new(configuration.clone());
+        let (_claim, raised) = claim_faulted_board(&tree);
+        let saver = tokio::spawn(
+            configuration
+                .clone()
+                .save_until(CancellationToken::new().child_token()),
+        );
+
+        configuration
+            .store(
+                &tree,
+                vec![(selector(), json!(1.2)), (fault(), Value::Null)],
+            )
+            .expect("a setting and a clear the board takes");
+        tokio::time::sleep(DEBOUNCE * 3).await;
+        saver.abort();
+
+        assert_eq!(raised.get(), None);
+        assert_eq!(configuration.resolve(&fault().as_path().unwrap()), None);
+        let saved = std::fs::read_to_string(scratch.0.join("saved-config.yaml"))
+            .expect("the setting was saved");
+        assert!(saved.contains("target_voltage_v"), "{saved}");
+        assert!(!saved.contains("fault"), "{saved}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_clear_alone_asks_for_no_save() {
+        let scratch = Scratch::new();
+        let configuration = load(&scratch);
+        let tree = Tree::new(configuration.clone());
+        let (_claim, raised) = claim_faulted_board(&tree);
+
+        write(&configuration, &tree, fault(), Value::Null).expect("a clear the board takes");
+
+        let asked = tokio::time::timeout(DEBOUNCE, configuration.save_requested.notified()).await;
+        assert_eq!(raised.get(), None);
+        assert!(asked.is_err(), "the clear asked for a save");
+    }
+
+    #[test]
+    fn a_file_entry_for_a_fault_is_not_applied_and_is_found_as_a_mistake() {
+        let scratch = Scratch::new();
+        scratch.config(&format!(
+            "boards:\n  {BOARD}:\n    fault: over_temperature\n"
+        ));
+        let configuration = load(&scratch);
+        let tree = Tree::new(configuration.clone());
+        let (board, claim) = tree.root().collection("boards").member(BOARD);
+        let attached: Fault<String> = board.fault("fault", claim.status());
+        configuration.reload(&tree).expect("a file that parses");
+
+        let unused: Vec<_> = configuration
+            .unused(&tree)
+            .into_iter()
+            .map(|entry| (entry.selector, entry.origin, entry.reported))
+            .collect();
+
+        assert_eq!(attached.get(), None);
+        assert_eq!(unused, vec![(fault(), Origin::Admin, true)]);
     }
 
     #[test]

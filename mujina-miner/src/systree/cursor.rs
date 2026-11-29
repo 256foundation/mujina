@@ -6,6 +6,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use super::attribute::{Attribute, AttributeValue, Report, SettingValue};
+use super::fault::{self, Fault};
 use super::guard::{ReadGuard, WriteGuard};
 use super::member::{Claim, Marker, MemberStatus};
 use super::path::Path;
@@ -139,6 +140,33 @@ impl Cursor {
         self.tree.attach_pair(first, second, check);
     }
 
+    /// Attaches a fault value under this cursor, tied to the
+    /// member's status.
+    ///
+    /// The fault starts null. Pass the status of the member that
+    /// can fail, from its [`Claim`]. The tree then writes that
+    /// status with each raise and each clear.
+    pub fn fault<T: AttributeValue>(&self, name: &str, status: &Report<MemberStatus>) -> Fault<T> {
+        self.attach_fault(name, status, None)
+    }
+
+    /// Attaches a fault with a check that runs when a client clears
+    /// it.
+    ///
+    /// A clear the check refuses is refused with the check's
+    /// reason, and the fault stays.
+    ///
+    /// The check runs while the tree is locked, so it must not
+    /// attach an attribute or open a guard.
+    pub fn fault_checked<T: AttributeValue>(
+        &self,
+        name: &str,
+        status: &Report<MemberStatus>,
+        check: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    ) -> Fault<T> {
+        self.attach_fault(name, status, Some(Box::new(check)))
+    }
+
     /// Returns the subtree under this cursor as JSON.
     ///
     /// Returns `None` when no attribute lies at or under this path,
@@ -188,6 +216,18 @@ impl Cursor {
 
         self.tree.attach_setting(path.clone(), cell.clone());
         Setting::new(cell, path)
+    }
+
+    fn attach_fault<T: AttributeValue>(
+        &self,
+        name: &str,
+        status: &Report<MemberStatus>,
+        check: Option<fault::Check>,
+    ) -> Fault<T> {
+        let fault = Fault::new(status.clone(), check);
+        self.tree
+            .attach(self.path.child(&with_unit(name, T::UNIT)), fault.erased());
+        fault
     }
 }
 

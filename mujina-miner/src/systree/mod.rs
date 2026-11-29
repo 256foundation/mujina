@@ -19,15 +19,18 @@
 //! Another stands for the claim a component owns on a member of a
 //! collection, which decides how long the member's attributes live.
 //!
-//! Two kinds of attribute live here. The daemon writes a report and
-//! a client reads it. A client writes a setting and the daemon
+//! Three kinds of attribute live here. The daemon writes a report
+//! and a client reads it. A client writes a setting and the daemon
 //! obeys it, and its value comes from the configuration layers
 //! through a [`Resolver`]. A component can register a check over
 //! two settings that limit each other, which sees the values both
-//! would take after a change (see [`Cursor::check_pair`]).
+//! would take after a change (see [`Cursor::check_pair`]). The
+//! daemon raises a [`Fault`] when a member fails, and a client
+//! clears it with a write of null, which the daemon does not save.
 
 mod attribute;
 mod cursor;
+mod fault;
 mod guard;
 mod member;
 mod pair;
@@ -44,6 +47,7 @@ mod tests;
 
 pub use attribute::{AttributeKind, AttributeValue, Report, SettingValue, ValueError};
 pub use cursor::Cursor;
+pub use fault::Fault;
 pub use guard::{ReadGuard, WriteGuard};
 pub use member::{Claim, MemberStatus};
 pub use path::{Path, PathError};
