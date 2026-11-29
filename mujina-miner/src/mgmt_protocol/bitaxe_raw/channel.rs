@@ -15,6 +15,7 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, FramedWrite};
 
 use super::{ControlCodec, Packet, Response, ResponseFormat};
+use crate::tracing::prelude::*;
 
 /// Control channel for bitaxe-raw protocol communication.
 ///
@@ -62,27 +63,28 @@ impl ControlChannel {
         // Send the packet (logging happens in encoder)
         inner.writer.send(packet).await?;
 
-        // Wait for response with matching ID
+        // Wait for the response with the matching ID. One with
+        // another ID answers an earlier call whose caller timed out
+        // or went away before it arrived. Skip it, or each later
+        // call would read the response to the call before it.
         let timeout = Duration::from_secs(1);
         let response = time::timeout(timeout, async {
-            match inner.reader.next().await {
-                Some(Ok(resp)) => {
-                    if resp.id != expected_id {
+            loop {
+                match inner.reader.next().await {
+                    Some(Ok(resp)) if resp.id == expected_id => return Ok(resp),
+                    Some(Ok(resp)) => debug!(
+                        expected = expected_id,
+                        got = resp.id,
+                        "Skipping a stale control response"
+                    ),
+                    Some(Err(e)) => return Err(e),
+                    None => {
                         return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "Response ID mismatch: expected {}, got {}",
-                                expected_id, resp.id
-                            ),
+                            io::ErrorKind::UnexpectedEof,
+                            "Control stream closed",
                         ));
                     }
-                    Ok(resp)
                 }
-                Some(Err(e)) => Err(e),
-                None => Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Control stream closed",
-                )),
             }
         })
         .await
@@ -110,5 +112,43 @@ impl ControlChannel {
         inner.next_id = inner.next_id.wrapping_add(1);
 
         inner.writer.send(packet).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt;
+
+    use super::super::Page;
+    use super::*;
+
+    /// Returns a v1 success response with no payload for `id`.
+    fn answer(id: u8) -> [u8; 4] {
+        [4, 0, id, 0]
+    }
+
+    #[tokio::test]
+    async fn a_call_skips_the_response_to_a_call_that_gave_up() {
+        let (host, mut device) = tokio::io::duplex(1024);
+        let channel = ControlChannel::new(host, ResponseFormat::V1);
+        let packet = || Packet::new(Page::GPIO, 0, vec![]);
+
+        // The first caller goes away before the device answers.
+        let gave_up = time::timeout(Duration::from_millis(50), channel.send_packet(packet())).await;
+        assert!(gave_up.is_err(), "the device has not answered yet");
+
+        // The device answers both calls, the first one late.
+        let second = tokio::spawn({
+            let channel = channel.clone();
+            async move { channel.send_packet(packet()).await }
+        });
+        device.write_all(&answer(0)).await.unwrap();
+        device.write_all(&answer(1)).await.unwrap();
+
+        let response = second
+            .await
+            .unwrap()
+            .expect("the second call gets its own response");
+        assert_eq!(response.id, 1);
     }
 }
