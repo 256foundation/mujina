@@ -47,9 +47,8 @@ run:
 test-bitaxe-gamma tier='smoke':
     cargo test --locked --test bitaxe_gamma -- --ignored --nocapture --test-threads=1 {{tier}}
 
-# Dependency edits use the nightly toolchain until cargo 1.100
-# enforces the cooldown in .cargo/config.toml on stable.
-CARGO_DEPS := "cargo +nightly"
+# Cargo 1.100+ enforces the cooldown configured in .cargo/config.toml.
+CARGO_DEPS := "cargo"
 
 # Update all dependencies to their newest allowed versions
 [group('deps')]
