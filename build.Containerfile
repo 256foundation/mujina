@@ -6,10 +6,10 @@
 # drift across builds but are stable system libraries that don't
 # affect build output.
 
-FROM docker.io/library/rust:1.94-bookworm@sha256:b2fe2c0f26e0e1759752b6b2eb93b119d30a80b91304f5b18069b31ea73eaee8
+FROM docker.io/library/rust:1.100-bookworm@sha256:baa95ea4bfe4278d161bbaedb2c1b45586bd1d7981569d63a268235f5467f311
 
 # These are pinned to the exact toolchain release by the base image digest.
-RUN rustup component add rustfmt clippy
+RUN rustup toolchain install 1.100 --component rustfmt --component clippy
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libudev-dev \
