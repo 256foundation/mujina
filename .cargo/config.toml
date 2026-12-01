@@ -1,7 +1,4 @@
-[unstable]
-min-publish-age = true
-
 [registry]
-# Dependency cooldown. Cargo enforces it in v1.100; until then the unstable
-# table turns it on in the nightly toolchain.
+# Dependency cooldown. Cargo enforces it from v1.100 on; older
+# versions ignore it.
 global-min-publish-age = "7 days"
