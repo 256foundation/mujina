@@ -18,17 +18,17 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 ///
 /// A `mining.notify` is the largest legitimate message, and its size
 /// is dominated by the hex-encoded coinbase transaction, so this cap
-/// also bounds the coinbase a pool can deliver, about 31 KB
-/// serialized after the notify's fixed fields. A P2WPKH payout
-/// output serializes to 31 bytes and a P2TR output to 43, so that is
-/// room for 750--1000 payouts to miner addresses. Pools that pay
-/// miners in the coinbase send the largest coinbases observed;
-/// recent coinbases from the Ocean pool measure a few dozen outputs,
-/// about 2 KB (mempool.space, Aug 2026). The cap matters because
-/// the transport is plaintext and the peer untrusted. Without it, a
-/// peer that never terminates a line grows the read buffer until
-/// the daemon runs out of memory.
-const MAX_MESSAGE_LEN: usize = 64 * 1024;
+/// also bounds the coinbase a pool can deliver. Pools that pay miners
+/// in the coinbase send the largest coinbases: P2Pool v2 adds one
+/// output per miner in its payout window, and a P2WPKH output
+/// serializes to 31 bytes, a P2PKH output to 34 and a P2TR output to
+/// 43. The cap fits a coinbase of 1,000,000 bytes, room for
+/// 23,000--32,000 payouts: 2,000,000 bytes of hex and about 97 KB for
+/// the notify's other fields. The cap matters because the transport
+/// is plaintext and the peer untrusted. Without it, a peer that never
+/// terminates a line grows the read buffer until the daemon runs out
+/// of memory.
+const MAX_MESSAGE_LEN: usize = 2 * 1024 * 1024;
 
 /// Message-level I/O for Stratum protocol.
 ///
