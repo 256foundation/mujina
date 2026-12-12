@@ -133,6 +133,13 @@ const GROUPS: &[EnvGroup] = &[
                 default: Some("50"),
                 example: None,
             },
+            EnvVar {
+                name: "MUJINA_CPUMINER_START_NONCE",
+                summary: "Initial nonce for each CPU mining task (decimal or 0x hex). \
+                          Useful for replaying known blocks without sweeping from zero.",
+                default: Some("0"),
+                example: Some("0xd69f0000"),
+            },
         ],
     },
     EnvGroup {

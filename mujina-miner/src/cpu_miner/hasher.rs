@@ -64,6 +64,7 @@ pub enum MinerCommand {
 
 struct LoopConfig {
     duty_percent: u8,
+    start_nonce: u32,
     cycle_ms: u64,
     ntime_tick: Duration,
 }
@@ -71,17 +72,19 @@ struct LoopConfig {
 struct LoopState {
     current_task: Option<HashTask>,
     cached_merkle_root: Option<bitcoin::TxMerkleNode>,
+    start_nonce: u32,
     nonce: u32,
     last_ntime_tick: Instant,
     shares_found: u64,
 }
 
 impl LoopState {
-    fn new() -> Self {
+    fn new(start_nonce: u32) -> Self {
         Self {
             current_task: None,
             cached_merkle_root: None,
-            nonce: 0,
+            start_nonce,
+            nonce: start_nonce,
             last_ntime_tick: Instant::now(),
             shares_found: 0,
         }
@@ -94,7 +97,7 @@ impl LoopState {
             | MinerCommand::ReplaceTask { task, response_tx } => {
                 self.cached_merkle_root = compute_merkle_root(&task);
                 let old = self.current_task.replace(task);
-                self.nonce = 0;
+                self.nonce = self.start_nonce;
                 self.last_ntime_tick = Instant::now();
                 update_status(status, true, self.shares_found);
                 let _ = response_tx.send(Ok(old));
@@ -123,16 +126,19 @@ impl LoopState {
 /// * `cmd_rx` - Channel for receiving commands
 /// * `status` - Shared status for queries
 /// * `duty_percent` - Target CPU duty cycle (1-100)
+/// * `start_nonce` - Initial nonce value for each new task
 /// * `shutdown` - Atomic flag for graceful shutdown
 pub fn run_mining_loop(
     thread_name: String,
     cmd_rx: mpsc::Receiver<MinerCommand>,
     status: Arc<RwLock<HashThreadStatus>>,
     duty_percent: u8,
+    start_nonce: u32,
     shutdown: Arc<AtomicBool>,
 ) {
     let config = LoopConfig {
         duty_percent,
+        start_nonce,
         cycle_ms: 1000,
         ntime_tick: Duration::from_secs(1),
     };
@@ -149,7 +155,7 @@ fn run_mining_loop_with_config(
     // Calculate duty cycle timing
     let work_ms = (config.cycle_ms as f64 * config.duty_percent as f64 / 100.0) as u64;
 
-    let mut state = LoopState::new();
+    let mut state = LoopState::new(config.start_nonce);
     let mut hashes_computed: u64 = 0;
     let mut last_hashrate_update = Instant::now();
 
@@ -429,14 +435,47 @@ mod tests {
         assert!(task.share_target.is_met_by(share.hash));
     }
 
-    #[test]
-    fn test_try_nonce_with_computed_merkle_root() {
+    fn make_block_881423_task(
+        version: VersionTemplate,
+        share_target: Target,
+        share_tx: tokio_mpsc::Sender<Share>,
+    ) -> HashTask {
         use crate::job_source::{ExtranonceRange, MerkleRootTemplate, test_blocks::block_881423};
 
         // Use block 881423 test data (same as dummy source). The hasher reads
         // only the task's extranonce, so the template's range is the full slot.
         let extranonce = block_881423::EXTRANONCE;
         let extranonce_range = ExtranonceRange::full(extranonce.width()).unwrap();
+
+        let template = Arc::new(JobTemplate {
+            id: "block-881423".into(),
+            prev_blockhash: *block_881423::PREV_BLOCKHASH,
+            version,
+            bits: *block_881423::BITS,
+            share_target,
+            time: block_881423::TIME,
+            merkle_root: MerkleRootKind::Computed(MerkleRootTemplate {
+                coinbase_prefix: block_881423::coinbase_prefix_bytes().to_vec(),
+                extranonce_prefix: block_881423::extranonce_prefix_bytes().to_vec(),
+                extranonce_range,
+                coinbase_suffix: block_881423::coinbase_suffix_bytes().to_vec(),
+                merkle_branches: block_881423::MERKLE_BRANCHES.clone(),
+            }),
+        });
+
+        HashTask {
+            template,
+            extranonce_range: None,
+            extranonce: Some(extranonce),
+            share_target,
+            ntime: block_881423::TIME,
+            share_tx,
+        }
+    }
+
+    #[test]
+    fn test_try_nonce_with_computed_merkle_root() {
+        use crate::job_source::test_blocks::block_881423;
 
         // Use an easy target for quick testing
         let easy_target = Target::from_be_bytes([
@@ -453,32 +492,8 @@ mod tests {
         )
         .unwrap();
 
-        let template = Arc::new(JobTemplate {
-            id: "test-computed".into(),
-            prev_blockhash: *block_881423::PREV_BLOCKHASH,
-            version,
-            bits: *block_881423::BITS,
-            share_target: easy_target,
-            time: block_881423::TIME,
-            merkle_root: MerkleRootKind::Computed(MerkleRootTemplate {
-                coinbase_prefix: block_881423::coinbase_prefix_bytes().to_vec(),
-                extranonce_prefix: block_881423::extranonce_prefix_bytes().to_vec(),
-                extranonce_range,
-                coinbase_suffix: block_881423::coinbase_suffix_bytes().to_vec(),
-                merkle_branches: block_881423::MERKLE_BRANCHES.clone(),
-            }),
-        });
-
         let (share_tx, _share_rx) = tokio_mpsc::channel(100);
-
-        let task = HashTask {
-            template,
-            extranonce_range: None,
-            extranonce: Some(extranonce),
-            share_target: easy_target,
-            ntime: block_881423::TIME,
-            share_tx,
-        };
+        let task = make_block_881423_task(version, easy_target, share_tx);
 
         // With computed merkle root and easy target, we should find shares
         let merkle_root = compute_merkle_root(&task).unwrap();
@@ -547,6 +562,7 @@ mod tests {
             "test-mid-cycle",
             LoopConfig {
                 duty_percent: 100,
+                start_nonce: 0,
                 cycle_ms: 500,
                 ntime_tick: Duration::from_millis(50),
             },
@@ -578,6 +594,7 @@ mod tests {
             "test-after-idle",
             LoopConfig {
                 duty_percent: 100,
+                start_nonce: 0,
                 cycle_ms: 20,
                 ntime_tick: Duration::from_millis(300),
             },
@@ -608,5 +625,36 @@ mod tests {
         miner.shutdown();
 
         assert!(seen > 0, "should emit shares");
+    }
+
+    #[test]
+    fn start_nonce_rediscovers_block_881423() {
+        use crate::job_source::test_blocks::block_881423;
+
+        let miner = TestLoop::spawn(
+            "test-start-nonce",
+            LoopConfig {
+                duty_percent: 100,
+                start_nonce: block_881423::NONCE - 16,
+                cycle_ms: 1000,
+                ntime_tick: Duration::from_secs(1),
+            },
+        );
+
+        let (share_tx, mut share_rx) = tokio_mpsc::channel(4);
+        let version =
+            VersionTemplate::new(*block_881423::VERSION, GeneralPurposeBits::none()).unwrap();
+        let task =
+            make_block_881423_task(version, Target::from_compact(*block_881423::BITS), share_tx);
+        miner.replace_task(task);
+
+        let share = share_rx.blocking_recv().expect("should find block 881423");
+        drop(share_rx);
+        miner.shutdown();
+
+        assert_eq!(share.nonce, block_881423::NONCE);
+        assert_eq!(share.ntime, block_881423::TIME);
+        assert_eq!(share.version, *block_881423::VERSION);
+        assert_eq!(share.hash, *block_881423::BLOCK_HASH);
     }
 }
