@@ -212,6 +212,16 @@ impl VersionTemplate {
 
         Ok(gp_bits.apply_to_version(self.base))
     }
+
+    /// Applies only the bits permitted by the template's mask to the base version.
+    ///
+    /// Chips such as the BM1370 report all 16 general purpose bits of the
+    /// hashed header rather than only the rolled bits. Masking the reported
+    /// bits against the template's mask preserves fixed bits in the base
+    /// version.
+    pub fn apply_masked(&self, reported: GeneralPurposeBits) -> Version {
+        (reported & self.gp_bits_mask).apply_to_version(self.base)
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +293,20 @@ mod tests {
             }
             other => panic!("Expected BaseHasGeneralPurposeBits error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_apply_masked_ignores_bits_outside_mask() {
+        const MASK: u32 = 0x0000_e000;
+        let target_version = *block_881423::VERSION;
+        let base = Version::from_consensus(target_version.to_consensus() & !(MASK as i32));
+        let template = VersionTemplate::new(base, GeneralPurposeBits::from_mask(MASK)).unwrap();
+
+        let full_reported = GeneralPurposeBits::from_version(target_version);
+        assert_eq!(template.apply_masked(full_reported), target_version);
+
+        let rolled_only = full_reported & template.gp_bits_mask();
+        assert_eq!(template.apply_masked(rolled_only), target_version);
     }
 
     #[test]
