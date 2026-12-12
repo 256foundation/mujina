@@ -946,6 +946,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_job_to_template_with_partial_version_mask_and_base_bits_outside_mask() {
+        use crate::job_source::test_blocks::block_881423;
+
+        const MASK: u32 = 0x0000_e000;
+        let target_version = *block_881423::VERSION;
+        let base_version = (target_version.to_consensus() as u32) & !MASK;
+        let source = source_with_state(vec![0, 0, 0, 0], 1, Some(256), Some(MASK));
+
+        let params = json!([
+            "jobid",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "aa",
+            "bb",
+            [],
+            format!("{base_version:08x}"),
+            "1d00ffff",
+            "5a5a5a5a",
+            true
+        ]);
+
+        let job = JobNotification::from_stratum_params(params.as_array().unwrap()).unwrap();
+        let template = source.job_to_template(job).unwrap();
+
+        assert_eq!(template.version.base().to_consensus() as u32, base_version);
+        assert_eq!(
+            template.version.gp_bits_mask(),
+            GeneralPurposeBits::from_mask(MASK)
+        );
+
+        let share = Share {
+            job_id: "jobid".into(),
+            nonce: block_881423::NONCE,
+            time: block_881423::TIME,
+            version: target_version,
+            extranonce: Some(Extranonce::from_bytes(&[0x00]).unwrap()),
+        };
+        let submit = source.share_to_submit_params(share).unwrap();
+        assert_eq!(
+            submit.version_bits,
+            Some((target_version.to_consensus() as u32) & MASK)
+        );
+    }
+
     /// Test job_to_template uses default difficulty when not set.
     #[test]
     fn test_job_to_template_default_difficulty() {
