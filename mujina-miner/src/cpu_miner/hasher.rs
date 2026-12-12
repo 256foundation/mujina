@@ -62,10 +62,17 @@ pub enum MinerCommand {
     Shutdown,
 }
 
+struct LoopConfig {
+    duty_percent: u8,
+    cycle_ms: u64,
+    ntime_tick: Duration,
+}
+
 struct LoopState {
     current_task: Option<HashTask>,
     cached_merkle_root: Option<bitcoin::TxMerkleNode>,
     nonce: u32,
+    last_ntime_tick: Instant,
     shares_found: u64,
 }
 
@@ -75,6 +82,7 @@ impl LoopState {
             current_task: None,
             cached_merkle_root: None,
             nonce: 0,
+            last_ntime_tick: Instant::now(),
             shares_found: 0,
         }
     }
@@ -87,6 +95,7 @@ impl LoopState {
                 self.cached_merkle_root = compute_merkle_root(&task);
                 let old = self.current_task.replace(task);
                 self.nonce = 0;
+                self.last_ntime_tick = Instant::now();
                 update_status(status, true, self.shares_found);
                 let _ = response_tx.send(Ok(old));
                 true
@@ -122,16 +131,29 @@ pub fn run_mining_loop(
     duty_percent: u8,
     shutdown: Arc<AtomicBool>,
 ) {
+    let config = LoopConfig {
+        duty_percent,
+        cycle_ms: 1000,
+        ntime_tick: Duration::from_secs(1),
+    };
+    run_mining_loop_with_config(thread_name, cmd_rx, status, config, shutdown);
+}
+
+fn run_mining_loop_with_config(
+    thread_name: String,
+    cmd_rx: mpsc::Receiver<MinerCommand>,
+    status: Arc<RwLock<HashThreadStatus>>,
+    config: LoopConfig,
+    shutdown: Arc<AtomicBool>,
+) {
     // Calculate duty cycle timing
-    let cycle_ms = 1000u64;
-    let work_ms = (cycle_ms as f64 * duty_percent as f64 / 100.0) as u64;
+    let work_ms = (config.cycle_ms as f64 * config.duty_percent as f64 / 100.0) as u64;
 
     let mut state = LoopState::new();
-    let mut last_ntime_tick = Instant::now();
     let mut hashes_computed: u64 = 0;
     let mut last_hashrate_update = Instant::now();
 
-    loop {
+    'outer: loop {
         // Check shutdown flag
         if shutdown.load(Ordering::Relaxed) {
             break;
@@ -173,7 +195,7 @@ pub fn run_mining_loop(
                     if !state.apply_command(cmd, &status) {
                         return;
                     }
-                    break;
+                    continue 'outer;
                 }
 
                 // Try this nonce
@@ -197,17 +219,17 @@ pub fn run_mining_loop(
 
             // Sleep for remainder of cycle (utilization control)
             let elapsed = cycle_start.elapsed().as_millis() as u64;
-            let sleep_ms = cycle_ms.saturating_sub(elapsed);
+            let sleep_ms = config.cycle_ms.saturating_sub(elapsed);
             if sleep_ms > 0 {
                 std::thread::sleep(Duration::from_millis(sleep_ms));
             }
 
             // Roll ntime every second
-            if last_ntime_tick.elapsed() >= Duration::from_secs(1) {
+            if state.last_ntime_tick.elapsed() >= config.ntime_tick {
                 if let Some(ref mut task) = state.current_task {
                     task.ntime += 1;
                 }
-                last_ntime_tick = Instant::now();
+                state.last_ntime_tick = Instant::now();
             }
 
             // Update hashrate periodically
@@ -469,5 +491,122 @@ mod tests {
         }
 
         assert!(found, "Should find a share with computed merkle root");
+    }
+
+    struct TestLoop {
+        cmd_tx: mpsc::Sender<MinerCommand>,
+        shutdown: Arc<AtomicBool>,
+        handle: std::thread::JoinHandle<()>,
+    }
+
+    impl TestLoop {
+        fn spawn(name: &str, config: LoopConfig) -> Self {
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let status = Arc::new(RwLock::new(HashThreadStatus::default()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_clone = Arc::clone(&shutdown);
+            let thread_name = name.to_string();
+
+            let handle = std::thread::spawn(move || {
+                run_mining_loop_with_config(thread_name, cmd_rx, status, config, shutdown_clone);
+            });
+
+            Self {
+                cmd_tx,
+                shutdown,
+                handle,
+            }
+        }
+
+        fn replace_task(&self, task: HashTask) {
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            self.cmd_tx
+                .send(MinerCommand::ReplaceTask { task, response_tx })
+                .unwrap();
+            let _ = response_rx.blocking_recv().unwrap().unwrap();
+        }
+
+        fn update_task(&self, task: HashTask) {
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            self.cmd_tx
+                .send(MinerCommand::UpdateTask { task, response_tx })
+                .unwrap();
+            let _ = response_rx.blocking_recv().unwrap().unwrap();
+        }
+
+        fn shutdown(self) {
+            self.shutdown.store(true, Ordering::Relaxed);
+            let _ = self.cmd_tx.send(MinerCommand::Shutdown);
+            self.handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn mid_cycle_replace_task_keeps_initial_ntime() {
+        let miner = TestLoop::spawn(
+            "test-mid-cycle",
+            LoopConfig {
+                duty_percent: 100,
+                cycle_ms: 500,
+                ntime_tick: Duration::from_millis(50),
+            },
+        );
+
+        let mut task1 = make_test_task();
+        task1.share_target = Target::from_be_bytes([0u8; 32]);
+        miner.replace_task(task1);
+
+        // Let more than ntime_tick elapse while hashing inside the 500 ms cycle.
+        std::thread::sleep(Duration::from_millis(80));
+
+        let (share_tx, mut share_rx) = tokio_mpsc::channel(16);
+        let mut task2 = make_test_task();
+        task2.ntime = 2_000_000_000;
+        task2.share_tx = share_tx;
+        miner.replace_task(task2);
+
+        let share = share_rx.blocking_recv().expect("should emit a share");
+        drop(share_rx);
+        miner.shutdown();
+
+        assert_eq!(share.ntime, 2_000_000_000);
+    }
+
+    #[test]
+    fn task_after_idle_does_not_roll_ntime_on_first_cycle() {
+        let miner = TestLoop::spawn(
+            "test-after-idle",
+            LoopConfig {
+                duty_percent: 100,
+                cycle_ms: 20,
+                ntime_tick: Duration::from_millis(300),
+            },
+        );
+
+        // Stay idle past ntime_tick before assigning the first task.
+        std::thread::sleep(Duration::from_millis(350));
+
+        let (share_tx, mut share_rx) = tokio_mpsc::channel(64);
+        let mut task = make_test_task();
+        task.ntime = 1_900_000_000;
+        task.share_tx = share_tx;
+        miner.update_task(task);
+
+        // Drain shares across multiple 20 ms cycles while remaining well under
+        // the 300 ms tick.
+        let started = Instant::now();
+        let mut seen = 0usize;
+        while started.elapsed() < Duration::from_millis(60) {
+            let share = share_rx.blocking_recv().expect("should emit a share");
+            assert_eq!(
+                share.ntime, 1_900_000_000,
+                "ntime rolled before ntime_tick elapsed"
+            );
+            seen += 1;
+        }
+        drop(share_rx);
+        miner.shutdown();
+
+        assert!(seen > 0, "should emit shares");
     }
 }
