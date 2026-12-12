@@ -234,7 +234,7 @@ impl StratumV1Source {
         // Use authorized mask from pool (or none if pool didn't authorize version rolling)
         let gp_bits_mask = state
             .version_mask
-            .map(|mask| GeneralPurposeBits::from(&mask.to_be_bytes()))
+            .map(GeneralPurposeBits::from_mask)
             .unwrap_or_else(GeneralPurposeBits::none);
 
         let version_template = VersionTemplate::new(job.version, gp_bits_mask)?;
@@ -860,8 +860,8 @@ mod tests {
         // Version mask should allow GP bits (bits 13-28)
         let gp_mask = template.version.gp_bits_mask();
         assert_eq!(
-            gp_mask.as_bytes(),
-            &[0xff, 0xff],
+            gp_mask,
+            GeneralPurposeBits::full(),
             "GP bits mask should be full (0xffff) for mask 0x1fffe000"
         );
 
@@ -940,8 +940,8 @@ mod tests {
         // GP bits mask should be zero when no version rolling
         let gp_mask = template.version.gp_bits_mask();
         assert_eq!(
-            gp_mask.as_bytes(),
-            &[0x00, 0x00],
+            gp_mask,
+            GeneralPurposeBits::none(),
             "GP bits mask should be zero without version rolling"
         );
     }
