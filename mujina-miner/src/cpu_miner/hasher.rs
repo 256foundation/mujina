@@ -62,6 +62,47 @@ pub enum MinerCommand {
     Shutdown,
 }
 
+struct LoopState {
+    current_task: Option<HashTask>,
+    cached_merkle_root: Option<bitcoin::TxMerkleNode>,
+    nonce: u32,
+    shares_found: u64,
+}
+
+impl LoopState {
+    fn new() -> Self {
+        Self {
+            current_task: None,
+            cached_merkle_root: None,
+            nonce: 0,
+            shares_found: 0,
+        }
+    }
+
+    /// Apply a command, returning `false` on shutdown.
+    fn apply_command(&mut self, cmd: MinerCommand, status: &Arc<RwLock<HashThreadStatus>>) -> bool {
+        match cmd {
+            MinerCommand::UpdateTask { task, response_tx }
+            | MinerCommand::ReplaceTask { task, response_tx } => {
+                self.cached_merkle_root = compute_merkle_root(&task);
+                let old = self.current_task.replace(task);
+                self.nonce = 0;
+                update_status(status, true, self.shares_found);
+                let _ = response_tx.send(Ok(old));
+                true
+            }
+            MinerCommand::GoIdle { response_tx } => {
+                self.cached_merkle_root = None;
+                let old = self.current_task.take();
+                update_status(status, false, self.shares_found);
+                let _ = response_tx.send(Ok(old));
+                true
+            }
+            MinerCommand::Shutdown => false,
+        }
+    }
+}
+
 /// Run the CPU mining loop.
 ///
 /// This function runs in a dedicated `std::thread`. It receives commands
@@ -85,11 +126,8 @@ pub fn run_mining_loop(
     let cycle_ms = 1000u64;
     let work_ms = (cycle_ms as f64 * duty_percent as f64 / 100.0) as u64;
 
-    let mut current_task: Option<HashTask> = None;
-    let mut cached_merkle_root: Option<bitcoin::TxMerkleNode> = None;
-    let mut nonce: u32 = 0;
+    let mut state = LoopState::new();
     let mut last_ntime_tick = Instant::now();
-    let mut shares_found: u64 = 0;
     let mut hashes_computed: u64 = 0;
     let mut last_hashrate_update = Instant::now();
 
@@ -102,38 +140,18 @@ pub fn run_mining_loop(
         // Process any pending commands
         loop {
             match cmd_rx.try_recv() {
-                Ok(cmd) => match cmd {
-                    MinerCommand::UpdateTask { task, response_tx } => {
-                        cached_merkle_root = compute_merkle_root(&task);
-                        let old = current_task.replace(task);
-                        nonce = 0;
-                        update_status(&status, true, shares_found);
-                        let _ = response_tx.send(Ok(old));
-                    }
-                    MinerCommand::ReplaceTask { task, response_tx } => {
-                        cached_merkle_root = compute_merkle_root(&task);
-                        let old = current_task.replace(task);
-                        nonce = 0;
-                        update_status(&status, true, shares_found);
-                        let _ = response_tx.send(Ok(old));
-                    }
-                    MinerCommand::GoIdle { response_tx } => {
-                        cached_merkle_root = None;
-                        let old = current_task.take();
-                        update_status(&status, false, shares_found);
-                        let _ = response_tx.send(Ok(old));
-                    }
-                    MinerCommand::Shutdown => {
+                Ok(cmd) => {
+                    if !state.apply_command(cmd, &status) {
                         return;
                     }
-                },
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
         }
 
         // Mine if we have a task
-        if current_task.is_some() {
+        if state.current_task.is_some() {
             let cycle_start = Instant::now();
 
             // Hash for work_ms milliseconds, checking time only every 10000 hashes
@@ -152,40 +170,18 @@ pub fn run_mining_loop(
                 if hashes_computed.is_multiple_of(1000)
                     && let Ok(cmd) = cmd_rx.try_recv()
                 {
-                    match cmd {
-                        MinerCommand::ReplaceTask { task, response_tx } => {
-                            cached_merkle_root = compute_merkle_root(&task);
-                            let old = current_task.replace(task);
-                            nonce = 0;
-                            update_status(&status, true, shares_found);
-                            let _ = response_tx.send(Ok(old));
-                            // Continue with new task in next iteration
-                            break;
-                        }
-                        MinerCommand::UpdateTask { task, response_tx } => {
-                            cached_merkle_root = compute_merkle_root(&task);
-                            let old = current_task.replace(task);
-                            nonce = 0;
-                            update_status(&status, true, shares_found);
-                            let _ = response_tx.send(Ok(old));
-                            break;
-                        }
-                        MinerCommand::GoIdle { response_tx } => {
-                            cached_merkle_root = None;
-                            let old = current_task.take();
-                            update_status(&status, false, shares_found);
-                            let _ = response_tx.send(Ok(old));
-                            break;
-                        }
-                        MinerCommand::Shutdown => return,
+                    if !state.apply_command(cmd, &status) {
+                        return;
                     }
+                    break;
                 }
 
                 // Try this nonce
-                if let (Some(task), Some(merkle_root)) = (&current_task, cached_merkle_root)
-                    && let Some(share) = try_nonce(task, merkle_root, nonce)
+                if let (Some(task), Some(merkle_root)) =
+                    (&state.current_task, state.cached_merkle_root)
+                    && let Some(share) = try_nonce(task, merkle_root, state.nonce)
                 {
-                    shares_found += 1;
+                    state.shares_found += 1;
                     debug!(
                         thread = %thread_name,
                         nonce = %format!("{:#010x}", share.nonce),
@@ -195,7 +191,7 @@ pub fn run_mining_loop(
                     let _ = task.share_tx.blocking_send(share);
                 }
 
-                nonce = nonce.wrapping_add(1);
+                state.nonce = state.nonce.wrapping_add(1);
                 hashes_computed += 1;
             }
 
@@ -208,7 +204,7 @@ pub fn run_mining_loop(
 
             // Roll ntime every second
             if last_ntime_tick.elapsed() >= Duration::from_secs(1) {
-                if let Some(ref mut task) = current_task {
+                if let Some(ref mut task) = state.current_task {
                     task.ntime += 1;
                 }
                 last_ntime_tick = Instant::now();
@@ -223,14 +219,14 @@ pub fn run_mining_loop(
                 trace!(
                     thread = %thread_name,
                     hashrate = %hashrate,
-                    shares = shares_found,
+                    shares = state.shares_found,
                     "CPU miner stats"
                 );
 
                 {
                     let mut s = status.write().unwrap();
                     s.hashrate = hashrate;
-                    s.chip_shares_found = shares_found;
+                    s.chip_shares_found = state.shares_found;
                 }
 
                 hashes_computed = 0;
