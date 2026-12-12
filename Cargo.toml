@@ -3,7 +3,8 @@ members = ["mujina-miner"]
 resolver = "2"
 
 [workspace.package]
-# When bumping the compiler version, also update build.Containerfile.
+# When bumping the compiler version, also update build.Containerfile
+# and Containerfile.
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["Ryan Kuester <rkuester@insymbols.com>"]
