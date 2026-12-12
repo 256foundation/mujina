@@ -351,6 +351,7 @@ where
                             if flow.is_break() {
                                 break;
                             }
+                            ntime_ticker.reset();
                         }
 
                         ThreadCommand::ReplaceTask { new_task, response_tx } => {
@@ -360,6 +361,7 @@ where
                             if flow.is_break() {
                                 break;
                             }
+                            ntime_ticker.reset();
                         }
 
                         ThreadCommand::GoIdle { response_tx } => {
