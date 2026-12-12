@@ -63,7 +63,8 @@ impl CpuHashThread {
     ///
     /// * `name` - Human-readable name for logging
     /// * `duty_percent` - Target CPU duty cycle (1-100)
-    pub fn new(name: String, duty_percent: u8) -> Self {
+    /// * `start_nonce` - Initial nonce value for each new task
+    pub fn new(name: String, duty_percent: u8, start_nonce: u32) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = tokio_mpsc::channel(100);
 
@@ -84,6 +85,7 @@ impl CpuHashThread {
                     cmd_rx,
                     status_clone,
                     duty_percent,
+                    start_nonce,
                     shutdown_clone,
                 );
             })

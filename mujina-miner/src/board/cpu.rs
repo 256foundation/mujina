@@ -47,6 +47,7 @@ async fn create_cpu_board() -> Result<BackplaneConnector> {
             Box::new(CpuHashThread::new(
                 format!("CPU Core {i}"),
                 config.duty_percent,
+                config.start_nonce,
             )) as _
         })
         .collect();
