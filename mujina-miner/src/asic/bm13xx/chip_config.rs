@@ -45,9 +45,11 @@ pub struct ChipConfig {
     /// Frequency increase per ramp write.
     pub ramp_step: Frequency,
 
-    /// Nonce sweep length, the factory value observed in captures at
-    /// the default frequency.
-    pub hash_counting_number: HashCountingNumber,
+    /// Hashing cores on the die.
+    pub cores: u32,
+
+    /// Width of each core's per-batch nonce counter, in bits.
+    pub sweep_counter_bits: u32,
 
     /// Nameplate hashrate of one chip: a production machine's
     /// specified hashrate over its chip count, rounded.
@@ -76,6 +78,25 @@ impl ChipConfig {
     /// Returns true if `model` matches this chip's model.
     pub fn verify_model(&self, model: ChipModel) -> bool {
         self.model == model
+    }
+
+    /// Returns the sweep deadline for `pll` on a chain of `chip_count` chips.
+    ///
+    /// Each core advances one candidate per hash clock and the register
+    /// counts two crystal periods per unit. Subtracts a 200-unit guard for
+    /// the measured ~130-unit overrun so each sweep stays inside its slice.
+    pub fn hash_counting_number(&self, pll: PllDivider, chip_count: usize) -> HashCountingNumber {
+        const GUARD_UNITS: u64 = 200;
+        let cores_up = u64::from(self.cores.next_power_of_two());
+        let chips_up = (chip_count.max(1) as u64).next_power_of_two();
+        let slice = (1u64 << 32) / cores_up / chips_up;
+        let slice = slice.min(1u64 << self.sweep_counter_bits);
+        let post_div1 = u64::from((pll.post_div >> 4) + 1);
+        let post_div2 = u64::from((pll.post_div & 0x0f) + 1);
+        let units =
+            slice * u64::from(pll.ref_div) * post_div1 * post_div2 / (2 * u64::from(pll.fb_div));
+        let units = units.saturating_sub(GUARD_UNITS).max(1);
+        HashCountingNumber::from(units as u32)
     }
 
     /// Calculates the optimal PLL configuration for `freq`.
@@ -142,13 +163,15 @@ pub fn bm1362() -> ChipConfig {
         freq_range: Frequency::from_mhz(56.25)..=Frequency::from_mhz(525.0),
         default_freq: Frequency::from_mhz(525.0),
         ramp_step: Frequency::from_mhz(6.25),
-        hash_counting_number: HashCountingNumber::from(0x1381),
         // S19j Pro: 104 TH/s over 378 chips
         nameplate: HashRate::from_gigahashes(275.0),
         soft_reset_defaults: SoftResetControl::defaults(ChipModel::BM1362),
         core_reset: SoftResetControl::core_reset(ChipModel::BM1362),
         misc_control: MiscControl::reporting_enabled(ChipModel::BM1362),
         analog_mux: AnalogMux::bring_up(ChipModel::BM1362),
+        cores: 65,
+        // 18-bit counter below the chip address
+        sweep_counter_bits: 18,
         // Register offset and value from the S19j Pro capture
         clock_select: CoreCommand::write_all(CoreRegister::ClockSelectBM1362, 0x40),
         pll_params: PllParams {
@@ -169,13 +192,15 @@ pub fn bm1370() -> ChipConfig {
         freq_range: Frequency::from_mhz(56.25)..=Frequency::from_mhz(600.0),
         default_freq: Frequency::from_mhz(525.0),
         ramp_step: Frequency::from_mhz(6.25),
-        hash_counting_number: HashCountingNumber::from(0x1EB5),
         // S21 Pro: 234 TH/s over 195 chips
         nameplate: HashRate::from_terahashes(1.2),
         soft_reset_defaults: SoftResetControl::defaults(ChipModel::BM1370),
         core_reset: SoftResetControl::core_reset(ChipModel::BM1370),
         misc_control: MiscControl::reporting_enabled(ChipModel::BM1370),
         analog_mux: AnalogMux::bring_up(ChipModel::BM1370),
+        cores: 128,
+        // 25-bit counter below the core id
+        sweep_counter_bits: 25,
         // Register offset and value from the Bitaxe capture
         clock_select: CoreCommand::write_all(CoreRegister::ClockSelectBM1368, 0x00),
         pll_params: PllParams {
@@ -233,6 +258,41 @@ mod tests {
             vco_sel: VcoSel::High,
             ..low(fb_div, ref_div, post_div)
         }
+    }
+
+    #[test]
+    fn sweep_deadline_matches_the_factory_value_at_eighty_percent() {
+        // The S19j Pro writes 0x1381 at 525 MHz on a 126-chip chain,
+        // which REFERENCE.md puts at 80% of full coverage
+        let config = bm1362();
+        let pll = config.calculate_pll(Frequency::from_mhz(525.0)).unwrap();
+        let ours = config.hash_counting_number(pll, 126);
+        let full = f64::from(u32::from(ours)) + 200.0;
+        let factory = f64::from(0x1381_u32);
+        let ratio = factory / full;
+        assert!((0.78..=0.82).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
+    fn sweep_deadline_is_bounded_by_the_counter_width() {
+        // A short BM1362 chain gets the same per-core slice as a
+        // long one, because the nonce's 18-bit counter is the slice
+        let config = bm1362();
+        let pll = config.calculate_pll(Frequency::from_mhz(525.0)).unwrap();
+        assert_eq!(
+            config.hash_counting_number(pll, 12),
+            config.hash_counting_number(pll, 126)
+        );
+    }
+
+    #[test]
+    fn sweep_deadline_doubles_when_the_clock_halves() {
+        let config = bm1370();
+        let fast = config.calculate_pll(Frequency::from_mhz(525.0)).unwrap();
+        let slow = config.calculate_pll(Frequency::from_mhz(262.5)).unwrap();
+        let fast = u64::from(u32::from(config.hash_counting_number(fast, 1))) + 200;
+        let slow = u64::from(u32::from(config.hash_counting_number(slow, 1))) + 200;
+        assert!(slow.abs_diff(2 * fast) <= 2, "{slow} vs 2 x {fast}");
     }
 
     #[test]
