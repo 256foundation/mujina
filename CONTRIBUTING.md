@@ -206,11 +206,12 @@ that check against the base branch. When an underage version must
 go in, such as a security fix that cannot wait, a maintainer
 merges despite the failed CI job.
 
-Cargo's min-publish-age setting is unstable until cargo 1.100. Until
-it ships, only the nightly toolchain enforces the age, so the just
-recipes which edit dependencies run `cargo +nightly`. Stable cargo
-ignores the setting without a warning, so a plain `cargo add` or
-`cargo update` picks young versions.
+Cargo enforces the cooldown from version 1.100 on. Older versions
+ignore the setting (silently before 1.98, or with a warning in
+1.98--1.99), so the just recipes that edit dependencies refuse to
+run on cargo older than 1.100. A plain `cargo add` or `cargo
+update` on an older cargo still picks young versions, which
+`just check-dep-cooldown` and CI catch afterwards.
 
 To refresh all dependencies to the newest allowed versions:
 
