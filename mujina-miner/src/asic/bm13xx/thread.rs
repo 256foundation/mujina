@@ -791,11 +791,19 @@ where
 
         debug!("Frequency ramping complete");
 
+        let target_pll = self
+            .config
+            .calculate_pll(self.config.default_freq)
+            .context("no PLL solution for the target frequency")?;
+        let deadline = self
+            .config
+            .hash_counting_number(target_pll, self.chain.chip_count());
+
         // Final configuration
         self.chip_commands
             .send(RegisterCommand::WriteRegister(WriteRegister {
                 destination: Destination::Broadcast,
-                register: Register::HashCountingNumber(self.config.hash_counting_number),
+                register: Register::HashCountingNumber(deadline),
             }))
             .await?;
         self.chip_commands
@@ -811,10 +819,6 @@ where
         // chip at its assigned address; a directed read answered at
         // that address also proves the chip took it.
         debug!("Verifying chain configuration");
-        let target_pll = self
-            .config
-            .calculate_pll(self.config.default_freq)
-            .context("no PLL solution for the target frequency")?;
         // What each chip should answer. The registers answer as
         // written, except PLL_DIVIDER bit 31, the lock report
         // (LOCKED), which a healthy chip answers set after the ramp.
