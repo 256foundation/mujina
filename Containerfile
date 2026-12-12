@@ -1,5 +1,5 @@
 # Stage 1: Build.
-FROM docker.io/library/rust:1.94-bookworm@sha256:b2fe2c0f26e0e1759752b6b2eb93b119d30a80b91304f5b18069b31ea73eaee8 AS builder
+FROM docker.io/library/rust:1.100-bookworm@sha256:baa95ea4bfe4278d161bbaedb2c1b45586bd1d7981569d63a268235f5467f311 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libudev-dev \
