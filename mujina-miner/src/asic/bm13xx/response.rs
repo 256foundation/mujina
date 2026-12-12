@@ -130,8 +130,7 @@ impl Response {
 
                 // Version rolling field: 2 bytes, big-endian
                 // Occupies bits 28-13 of block version when shifted left 13
-                let version_bytes = [bytes.get_u8(), bytes.get_u8()];
-                let version = GeneralPurposeBits::from(version_bytes);
+                let version = GeneralPurposeBits::new(bytes.get_u16());
                 // CRC already consumed
 
                 // The result header packs the job id above the subcore
@@ -291,7 +290,7 @@ mod tests {
         assert_eq!(subcore_id, 9);
 
         // Version
-        assert_eq!(version, GeneralPurposeBits::new([0x22, 0xF9]));
+        assert_eq!(version, GeneralPurposeBits::new(0x22f9));
 
         // The chip's fields, per the reference's worked example
         assert_eq!(
@@ -326,7 +325,7 @@ mod tests {
             nonce: 0x40A60018,
             job_id: 9,
             excess_difficulty: 2,
-            version: GeneralPurposeBits::new([0x22, 0xF9]),
+            version: GeneralPurposeBits::new(0x22f9),
             subcore_id: 9,
         };
         assert_eq!(
@@ -353,7 +352,7 @@ mod tests {
                 0x02,
                 5,
                 14,
-                GeneralPurposeBits::new([0x00, 0x2E]),
+                GeneralPurposeBits::new(0x002e),
             ),
             // RX: AA 55 46 03 32 E7 00 C3 2C 83 99
             // result_header=0xc3: bits[7:4]=12, bits[3:0]=3
@@ -366,7 +365,7 @@ mod tests {
                 0x00,
                 12,
                 3,
-                GeneralPurposeBits::new([0x2C, 0x83]),
+                GeneralPurposeBits::new(0x2c83),
             ),
         ];
 
@@ -421,7 +420,7 @@ mod tests {
         assert_eq!(job_id, 30);
         assert_eq!(subcore_id, 2);
 
-        assert_eq!(version, GeneralPurposeBits::new([0x7c, 0x3e]));
+        assert_eq!(version, GeneralPurposeBits::new(0x7c3e));
     }
 
     #[test]
@@ -695,13 +694,13 @@ mod tests {
         assert_eq!(excess_difficulty, *esp_miner_job::wire_rx::MIDSTATE_NUM);
         assert_eq!(job_id, *esp_miner_job::wire_rx::JOB_ID);
         assert_eq!(subcore_id, *esp_miner_job::wire_rx::SUBCORE_ID);
-        // VERSION_ROLLING_FIELD is u16, convert to big-endian bytes
-        let expected_bytes = esp_miner_job::wire_rx::VERSION_ROLLING_FIELD.to_be_bytes();
-        assert_eq!(version, GeneralPurposeBits::new(expected_bytes));
+        assert_eq!(
+            version,
+            GeneralPurposeBits::new(*esp_miner_job::wire_rx::VERSION_ROLLING_FIELD)
+        );
 
         // Verify version rolling field shifted left 13 matches submit VERSION
-        let bits_as_u16 = u16::from_be_bytes(*version.as_bytes());
-        let version_shifted = (bits_as_u16 as u32) << 13;
+        let version_shifted = (version.to_u16() as u32) << 13;
         assert_eq!(
             version_shifted,
             *esp_miner_job::submit::VERSION,
