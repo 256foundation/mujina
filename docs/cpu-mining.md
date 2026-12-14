@@ -80,6 +80,24 @@ Unreasonably fast rates (around 600 shares/min per thread or more)
 may not be achieved because the scheduler's internal share filter
 caps the per-thread rate to prevent flooding.
 
+## Setting the Starting Nonce
+
+Each CPU thread starts sweeping from nonce `0` on each new task. Set
+`MUJINA_CPUMINER_START_NONCE` to a decimal or `0x`-prefixed hexadecimal
+value to begin at a different offset:
+
+```bash
+MUJINA_CPUMINER_THREADS=1 \
+MUJINA_USB_DISABLE=1 \
+MUJINA_CPUMINER_START_NONCE=0xd69f0000 \
+MUJINA_POOL_URL="stratum+tcp://127.0.0.1:3333" \
+MUJINA_POOL_USER="worker" \
+cargo run
+```
+
+This lets CPU runs reproduce a known block against a replay pool such as
+ArtifactPool without sweeping billions of nonces from zero.
+
 ## Running Without a Pool
 
 Without `MUJINA_POOL_URL`, the miner uses a dummy job source that generates
@@ -102,9 +120,10 @@ For deploying to cloud infrastructure or container orchestration platforms, see
 
 ## Environment Reference
 
-| Variable | Description |
-|----------|-------------|
-| `MUJINA_CPUMINER_THREADS` | Number of mining threads; presence enables CPU mining |
-| `MUJINA_CPUMINER_DUTY` | Duty cycle percentage, 1-100 (default: 50) |
-| `MUJINA_USB_DISABLE` | Set to `1` to skip USB device discovery |
-| `MUJINA_POOL_FORCED_RATE` | Target share rate in shares/min |
+| Variable                      | Description                                             |
+|-------------------------------|---------------------------------------------------------|
+| `MUJINA_CPUMINER_THREADS`     | Number of mining threads; presence enables CPU mining   |
+| `MUJINA_CPUMINER_DUTY`        | Duty cycle percentage, 1-100 (default: 50)              |
+| `MUJINA_CPUMINER_START_NONCE` | Starting nonce per task, decimal or 0x hex (default: 0) |
+| `MUJINA_USB_DISABLE`          | Set to `1` to skip USB device discovery                 |
+| `MUJINA_POOL_FORCED_RATE`     | Target share rate in shares/min                         |

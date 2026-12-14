@@ -846,16 +846,22 @@ pub struct MidstateConfig {
 }
 
 impl MidstateConfig {
-    /// Returns the configuration every capture uses: full mask,
-    /// generation code 1, automatic midstate generation.
-    pub fn full_rolling() -> Self {
+    /// Returns the automatic midstate configuration for the given
+    /// 16-bit version-rolling mask.
+    pub fn with_version_mask(version_mask: u16) -> Self {
         Self {
-            version_mask: 0xffff,
+            version_mask,
             midstate_gen: 1,
             unexplained: 0,
             version_fix: false,
             auto_gen: true,
         }
+    }
+
+    /// Returns the configuration all captures use: full mask,
+    /// generation code 1, automatic midstate generation.
+    pub fn full_rolling() -> Self {
+        Self::with_version_mask(0xffff)
     }
 
     pub fn encode(&self, dst: &mut BytesMut) {
@@ -1319,6 +1325,12 @@ mod midstate_config_tests {
     #[test]
     fn full_rolling() {
         round_trip(MidstateConfig::full_rolling());
+    }
+
+    #[test]
+    fn with_version_mask() {
+        round_trip(MidstateConfig::with_version_mask(0x0007));
+        round_trip(MidstateConfig::with_version_mask(0x0000));
     }
 
     #[test]

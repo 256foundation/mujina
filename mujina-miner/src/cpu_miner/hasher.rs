@@ -62,6 +62,59 @@ pub enum MinerCommand {
     Shutdown,
 }
 
+struct LoopConfig {
+    duty_percent: u8,
+    start_nonce: u32,
+    cycle_ms: u64,
+    ntime_tick: Duration,
+}
+
+struct LoopState {
+    current_task: Option<HashTask>,
+    cached_merkle_root: Option<bitcoin::TxMerkleNode>,
+    start_nonce: u32,
+    nonce: u32,
+    last_ntime_tick: Instant,
+    shares_found: u64,
+}
+
+impl LoopState {
+    fn new(start_nonce: u32) -> Self {
+        Self {
+            current_task: None,
+            cached_merkle_root: None,
+            start_nonce,
+            nonce: start_nonce,
+            last_ntime_tick: Instant::now(),
+            shares_found: 0,
+        }
+    }
+
+    /// Apply a command, returning `false` on shutdown.
+    fn apply_command(&mut self, cmd: MinerCommand, status: &Arc<RwLock<HashThreadStatus>>) -> bool {
+        match cmd {
+            MinerCommand::UpdateTask { task, response_tx }
+            | MinerCommand::ReplaceTask { task, response_tx } => {
+                self.cached_merkle_root = compute_merkle_root(&task);
+                let old = self.current_task.replace(task);
+                self.nonce = self.start_nonce;
+                self.last_ntime_tick = Instant::now();
+                update_status(status, true, self.shares_found);
+                let _ = response_tx.send(Ok(old));
+                true
+            }
+            MinerCommand::GoIdle { response_tx } => {
+                self.cached_merkle_root = None;
+                let old = self.current_task.take();
+                update_status(status, false, self.shares_found);
+                let _ = response_tx.send(Ok(old));
+                true
+            }
+            MinerCommand::Shutdown => false,
+        }
+    }
+}
+
 /// Run the CPU mining loop.
 ///
 /// This function runs in a dedicated `std::thread`. It receives commands
@@ -73,27 +126,40 @@ pub enum MinerCommand {
 /// * `cmd_rx` - Channel for receiving commands
 /// * `status` - Shared status for queries
 /// * `duty_percent` - Target CPU duty cycle (1-100)
+/// * `start_nonce` - Initial nonce value for each new task
 /// * `shutdown` - Atomic flag for graceful shutdown
 pub fn run_mining_loop(
     thread_name: String,
     cmd_rx: mpsc::Receiver<MinerCommand>,
     status: Arc<RwLock<HashThreadStatus>>,
     duty_percent: u8,
+    start_nonce: u32,
+    shutdown: Arc<AtomicBool>,
+) {
+    let config = LoopConfig {
+        duty_percent,
+        start_nonce,
+        cycle_ms: 1000,
+        ntime_tick: Duration::from_secs(1),
+    };
+    run_mining_loop_with_config(thread_name, cmd_rx, status, config, shutdown);
+}
+
+fn run_mining_loop_with_config(
+    thread_name: String,
+    cmd_rx: mpsc::Receiver<MinerCommand>,
+    status: Arc<RwLock<HashThreadStatus>>,
+    config: LoopConfig,
     shutdown: Arc<AtomicBool>,
 ) {
     // Calculate duty cycle timing
-    let cycle_ms = 1000u64;
-    let work_ms = (cycle_ms as f64 * duty_percent as f64 / 100.0) as u64;
+    let work_ms = (config.cycle_ms as f64 * config.duty_percent as f64 / 100.0) as u64;
 
-    let mut current_task: Option<HashTask> = None;
-    let mut cached_merkle_root: Option<bitcoin::TxMerkleNode> = None;
-    let mut nonce: u32 = 0;
-    let mut last_ntime_tick = Instant::now();
-    let mut shares_found: u64 = 0;
+    let mut state = LoopState::new(config.start_nonce);
     let mut hashes_computed: u64 = 0;
     let mut last_hashrate_update = Instant::now();
 
-    loop {
+    'outer: loop {
         // Check shutdown flag
         if shutdown.load(Ordering::Relaxed) {
             break;
@@ -102,38 +168,18 @@ pub fn run_mining_loop(
         // Process any pending commands
         loop {
             match cmd_rx.try_recv() {
-                Ok(cmd) => match cmd {
-                    MinerCommand::UpdateTask { task, response_tx } => {
-                        cached_merkle_root = compute_merkle_root(&task);
-                        let old = current_task.replace(task);
-                        nonce = 0;
-                        update_status(&status, true, shares_found);
-                        let _ = response_tx.send(Ok(old));
-                    }
-                    MinerCommand::ReplaceTask { task, response_tx } => {
-                        cached_merkle_root = compute_merkle_root(&task);
-                        let old = current_task.replace(task);
-                        nonce = 0;
-                        update_status(&status, true, shares_found);
-                        let _ = response_tx.send(Ok(old));
-                    }
-                    MinerCommand::GoIdle { response_tx } => {
-                        cached_merkle_root = None;
-                        let old = current_task.take();
-                        update_status(&status, false, shares_found);
-                        let _ = response_tx.send(Ok(old));
-                    }
-                    MinerCommand::Shutdown => {
+                Ok(cmd) => {
+                    if !state.apply_command(cmd, &status) {
                         return;
                     }
-                },
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
         }
 
         // Mine if we have a task
-        if current_task.is_some() {
+        if state.current_task.is_some() {
             let cycle_start = Instant::now();
 
             // Hash for work_ms milliseconds, checking time only every 10000 hashes
@@ -152,40 +198,18 @@ pub fn run_mining_loop(
                 if hashes_computed.is_multiple_of(1000)
                     && let Ok(cmd) = cmd_rx.try_recv()
                 {
-                    match cmd {
-                        MinerCommand::ReplaceTask { task, response_tx } => {
-                            cached_merkle_root = compute_merkle_root(&task);
-                            let old = current_task.replace(task);
-                            nonce = 0;
-                            update_status(&status, true, shares_found);
-                            let _ = response_tx.send(Ok(old));
-                            // Continue with new task in next iteration
-                            break;
-                        }
-                        MinerCommand::UpdateTask { task, response_tx } => {
-                            cached_merkle_root = compute_merkle_root(&task);
-                            let old = current_task.replace(task);
-                            nonce = 0;
-                            update_status(&status, true, shares_found);
-                            let _ = response_tx.send(Ok(old));
-                            break;
-                        }
-                        MinerCommand::GoIdle { response_tx } => {
-                            cached_merkle_root = None;
-                            let old = current_task.take();
-                            update_status(&status, false, shares_found);
-                            let _ = response_tx.send(Ok(old));
-                            break;
-                        }
-                        MinerCommand::Shutdown => return,
+                    if !state.apply_command(cmd, &status) {
+                        return;
                     }
+                    continue 'outer;
                 }
 
                 // Try this nonce
-                if let (Some(task), Some(merkle_root)) = (&current_task, cached_merkle_root)
-                    && let Some(share) = try_nonce(task, merkle_root, nonce)
+                if let (Some(task), Some(merkle_root)) =
+                    (&state.current_task, state.cached_merkle_root)
+                    && let Some(share) = try_nonce(task, merkle_root, state.nonce)
                 {
-                    shares_found += 1;
+                    state.shares_found += 1;
                     debug!(
                         thread = %thread_name,
                         nonce = %format!("{:#010x}", share.nonce),
@@ -195,23 +219,23 @@ pub fn run_mining_loop(
                     let _ = task.share_tx.blocking_send(share);
                 }
 
-                nonce = nonce.wrapping_add(1);
+                state.nonce = state.nonce.wrapping_add(1);
                 hashes_computed += 1;
             }
 
             // Sleep for remainder of cycle (utilization control)
             let elapsed = cycle_start.elapsed().as_millis() as u64;
-            let sleep_ms = cycle_ms.saturating_sub(elapsed);
+            let sleep_ms = config.cycle_ms.saturating_sub(elapsed);
             if sleep_ms > 0 {
                 std::thread::sleep(Duration::from_millis(sleep_ms));
             }
 
             // Roll ntime every second
-            if last_ntime_tick.elapsed() >= Duration::from_secs(1) {
-                if let Some(ref mut task) = current_task {
+            if state.last_ntime_tick.elapsed() >= config.ntime_tick {
+                if let Some(ref mut task) = state.current_task {
                     task.ntime += 1;
                 }
-                last_ntime_tick = Instant::now();
+                state.last_ntime_tick = Instant::now();
             }
 
             // Update hashrate periodically
@@ -223,14 +247,14 @@ pub fn run_mining_loop(
                 trace!(
                     thread = %thread_name,
                     hashrate = %hashrate,
-                    shares = shares_found,
+                    shares = state.shares_found,
                     "CPU miner stats"
                 );
 
                 {
                     let mut s = status.write().unwrap();
                     s.hashrate = hashrate;
-                    s.chip_shares_found = shares_found;
+                    s.chip_shares_found = state.shares_found;
                 }
 
                 hashes_computed = 0;
@@ -411,14 +435,47 @@ mod tests {
         assert!(task.share_target.is_met_by(share.hash));
     }
 
-    #[test]
-    fn test_try_nonce_with_computed_merkle_root() {
+    fn make_block_881423_task(
+        version: VersionTemplate,
+        share_target: Target,
+        share_tx: tokio_mpsc::Sender<Share>,
+    ) -> HashTask {
         use crate::job_source::{ExtranonceRange, MerkleRootTemplate, test_blocks::block_881423};
 
         // Use block 881423 test data (same as dummy source). The hasher reads
         // only the task's extranonce, so the template's range is the full slot.
         let extranonce = block_881423::EXTRANONCE;
         let extranonce_range = ExtranonceRange::full(extranonce.width()).unwrap();
+
+        let template = Arc::new(JobTemplate {
+            id: "block-881423".into(),
+            prev_blockhash: *block_881423::PREV_BLOCKHASH,
+            version,
+            bits: *block_881423::BITS,
+            share_target,
+            time: block_881423::TIME,
+            merkle_root: MerkleRootKind::Computed(MerkleRootTemplate {
+                coinbase_prefix: block_881423::coinbase_prefix_bytes().to_vec(),
+                extranonce_prefix: block_881423::extranonce_prefix_bytes().to_vec(),
+                extranonce_range,
+                coinbase_suffix: block_881423::coinbase_suffix_bytes().to_vec(),
+                merkle_branches: block_881423::MERKLE_BRANCHES.clone(),
+            }),
+        });
+
+        HashTask {
+            template,
+            extranonce_range: None,
+            extranonce: Some(extranonce),
+            share_target,
+            ntime: block_881423::TIME,
+            share_tx,
+        }
+    }
+
+    #[test]
+    fn test_try_nonce_with_computed_merkle_root() {
+        use crate::job_source::test_blocks::block_881423;
 
         // Use an easy target for quick testing
         let easy_target = Target::from_be_bytes([
@@ -435,32 +492,8 @@ mod tests {
         )
         .unwrap();
 
-        let template = Arc::new(JobTemplate {
-            id: "test-computed".into(),
-            prev_blockhash: *block_881423::PREV_BLOCKHASH,
-            version,
-            bits: *block_881423::BITS,
-            share_target: easy_target,
-            time: block_881423::TIME,
-            merkle_root: MerkleRootKind::Computed(MerkleRootTemplate {
-                coinbase_prefix: block_881423::coinbase_prefix_bytes().to_vec(),
-                extranonce_prefix: block_881423::extranonce_prefix_bytes().to_vec(),
-                extranonce_range,
-                coinbase_suffix: block_881423::coinbase_suffix_bytes().to_vec(),
-                merkle_branches: block_881423::MERKLE_BRANCHES.clone(),
-            }),
-        });
-
         let (share_tx, _share_rx) = tokio_mpsc::channel(100);
-
-        let task = HashTask {
-            template,
-            extranonce_range: None,
-            extranonce: Some(extranonce),
-            share_target: easy_target,
-            ntime: block_881423::TIME,
-            share_tx,
-        };
+        let task = make_block_881423_task(version, easy_target, share_tx);
 
         // With computed merkle root and easy target, we should find shares
         let merkle_root = compute_merkle_root(&task).unwrap();
@@ -473,5 +506,155 @@ mod tests {
         }
 
         assert!(found, "Should find a share with computed merkle root");
+    }
+
+    struct TestLoop {
+        cmd_tx: mpsc::Sender<MinerCommand>,
+        shutdown: Arc<AtomicBool>,
+        handle: std::thread::JoinHandle<()>,
+    }
+
+    impl TestLoop {
+        fn spawn(name: &str, config: LoopConfig) -> Self {
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let status = Arc::new(RwLock::new(HashThreadStatus::default()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_clone = Arc::clone(&shutdown);
+            let thread_name = name.to_string();
+
+            let handle = std::thread::spawn(move || {
+                run_mining_loop_with_config(thread_name, cmd_rx, status, config, shutdown_clone);
+            });
+
+            Self {
+                cmd_tx,
+                shutdown,
+                handle,
+            }
+        }
+
+        fn replace_task(&self, task: HashTask) {
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            self.cmd_tx
+                .send(MinerCommand::ReplaceTask { task, response_tx })
+                .unwrap();
+            let _ = response_rx.blocking_recv().unwrap().unwrap();
+        }
+
+        fn update_task(&self, task: HashTask) {
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            self.cmd_tx
+                .send(MinerCommand::UpdateTask { task, response_tx })
+                .unwrap();
+            let _ = response_rx.blocking_recv().unwrap().unwrap();
+        }
+
+        fn shutdown(self) {
+            self.shutdown.store(true, Ordering::Relaxed);
+            let _ = self.cmd_tx.send(MinerCommand::Shutdown);
+            self.handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn mid_cycle_replace_task_keeps_initial_ntime() {
+        let miner = TestLoop::spawn(
+            "test-mid-cycle",
+            LoopConfig {
+                duty_percent: 100,
+                start_nonce: 0,
+                cycle_ms: 500,
+                ntime_tick: Duration::from_millis(50),
+            },
+        );
+
+        let mut task1 = make_test_task();
+        task1.share_target = Target::from_be_bytes([0u8; 32]);
+        miner.replace_task(task1);
+
+        // Let more than ntime_tick elapse while hashing inside the 500 ms cycle.
+        std::thread::sleep(Duration::from_millis(80));
+
+        let (share_tx, mut share_rx) = tokio_mpsc::channel(16);
+        let mut task2 = make_test_task();
+        task2.ntime = 2_000_000_000;
+        task2.share_tx = share_tx;
+        miner.replace_task(task2);
+
+        let share = share_rx.blocking_recv().expect("should emit a share");
+        drop(share_rx);
+        miner.shutdown();
+
+        assert_eq!(share.ntime, 2_000_000_000);
+    }
+
+    #[test]
+    fn task_after_idle_does_not_roll_ntime_on_first_cycle() {
+        let miner = TestLoop::spawn(
+            "test-after-idle",
+            LoopConfig {
+                duty_percent: 100,
+                start_nonce: 0,
+                cycle_ms: 20,
+                ntime_tick: Duration::from_millis(300),
+            },
+        );
+
+        // Stay idle past ntime_tick before assigning the first task.
+        std::thread::sleep(Duration::from_millis(350));
+
+        let (share_tx, mut share_rx) = tokio_mpsc::channel(64);
+        let mut task = make_test_task();
+        task.ntime = 1_900_000_000;
+        task.share_tx = share_tx;
+        miner.update_task(task);
+
+        // Drain shares across multiple 20 ms cycles while remaining well under
+        // the 300 ms tick.
+        let started = Instant::now();
+        let mut seen = 0usize;
+        while started.elapsed() < Duration::from_millis(60) {
+            let share = share_rx.blocking_recv().expect("should emit a share");
+            assert_eq!(
+                share.ntime, 1_900_000_000,
+                "ntime rolled before ntime_tick elapsed"
+            );
+            seen += 1;
+        }
+        drop(share_rx);
+        miner.shutdown();
+
+        assert!(seen > 0, "should emit shares");
+    }
+
+    #[test]
+    fn start_nonce_rediscovers_block_881423() {
+        use crate::job_source::test_blocks::block_881423;
+
+        let miner = TestLoop::spawn(
+            "test-start-nonce",
+            LoopConfig {
+                duty_percent: 100,
+                start_nonce: block_881423::NONCE - 16,
+                cycle_ms: 1000,
+                ntime_tick: Duration::from_secs(1),
+            },
+        );
+
+        let (share_tx, mut share_rx) = tokio_mpsc::channel(4);
+        let version =
+            VersionTemplate::new(*block_881423::VERSION, GeneralPurposeBits::none()).unwrap();
+        let task =
+            make_block_881423_task(version, Target::from_compact(*block_881423::BITS), share_tx);
+        miner.replace_task(task);
+
+        let share = share_rx.blocking_recv().expect("should find block 881423");
+        drop(share_rx);
+        miner.shutdown();
+
+        assert_eq!(share.nonce, block_881423::NONCE);
+        assert_eq!(share.ntime, block_881423::TIME);
+        assert_eq!(share.version, *block_881423::VERSION);
+        assert_eq!(share.hash, *block_881423::BLOCK_HASH);
     }
 }

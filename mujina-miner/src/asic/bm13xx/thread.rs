@@ -37,6 +37,7 @@ use crate::{
     asic::hash_thread::{
         HashTask, HashThread, HashThreadCapabilities, HashThreadEvent, HashThreadStatus, Share,
     },
+    job_source::GeneralPurposeBits,
     tracing::prelude::*,
     types::{Difficulty, Frequency, ShareRate},
 };
@@ -249,6 +250,10 @@ struct Actor<W> {
     /// Whether lazy chain initialization has run.
     chain_initialized: bool,
 
+    /// Version-rolling mask currently programmed into the chips'
+    /// `MidstateConfig` register.
+    version_mask: GeneralPurposeBits,
+
     /// The task currently being hashed.
     current_task: Option<HashTask>,
 
@@ -285,6 +290,7 @@ where
             _reader: reader,
             asic_difficulty,
             chain_initialized: false,
+            version_mask: GeneralPurposeBits::full(),
             current_task: None,
             chip_jobs: ChipJobTracker::new(),
         }
@@ -345,6 +351,7 @@ where
                             if flow.is_break() {
                                 break;
                             }
+                            ntime_ticker.reset();
                         }
 
                         ThreadCommand::ReplaceTask { new_task, response_tx } => {
@@ -354,6 +361,7 @@ where
                             if flow.is_break() {
                                 break;
                             }
+                            ntime_ticker.reset();
                         }
 
                         ThreadCommand::GoIdle { response_tx } => {
@@ -478,6 +486,15 @@ where
             self.chip_jobs.clear();
         }
 
+        if let Err(e) = self
+            .update_version_mask(new_task.template.version.gp_bits_mask())
+            .await
+        {
+            error!(error = %e, "Failed to update chip version mask");
+            response_tx.send(Err(e)).ok();
+            return ControlFlow::Continue(());
+        }
+
         // Send the task's first job; the ntime roller sends the rest
         let chip_job_id = self.chip_jobs.insert(new_task.clone());
         let old_task = self.current_task.replace(new_task.clone());
@@ -504,6 +521,27 @@ where
         self.set_active(true);
         response_tx.send(Ok(old_task)).ok();
         ControlFlow::Continue(())
+    }
+
+    /// Updates the chips' version-rolling mask when the job's mask changes.
+    async fn update_version_mask(&mut self, new_mask: GeneralPurposeBits) -> Result<()> {
+        if new_mask == self.version_mask {
+            return Ok(());
+        }
+        let mask_u16 = new_mask.to_u16();
+        debug!(
+            version_mask = format!("{mask_u16:#06x}"),
+            "Updating chip version mask"
+        );
+        self.chip_commands
+            .send(RegisterCommand::WriteRegister(WriteRegister {
+                destination: Destination::Broadcast,
+                register: Register::MidstateConfig(MidstateConfig::with_version_mask(mask_u16)),
+            }))
+            .await
+            .map_err(|e| anyhow!("failed to send version mask to chip: {e:?}"))?;
+        self.version_mask = new_mask;
+        Ok(())
     }
 
     /// Initializes the chain on the first call; later calls are
@@ -753,11 +791,19 @@ where
 
         debug!("Frequency ramping complete");
 
+        let target_pll = self
+            .config
+            .calculate_pll(self.config.default_freq)
+            .context("no PLL solution for the target frequency")?;
+        let deadline = self
+            .config
+            .hash_counting_number(target_pll, self.chain.chip_count());
+
         // Final configuration
         self.chip_commands
             .send(RegisterCommand::WriteRegister(WriteRegister {
                 destination: Destination::Broadcast,
-                register: Register::HashCountingNumber(self.config.hash_counting_number),
+                register: Register::HashCountingNumber(deadline),
             }))
             .await?;
         self.chip_commands
@@ -773,10 +819,6 @@ where
         // chip at its assigned address; a directed read answered at
         // that address also proves the chip took it.
         debug!("Verifying chain configuration");
-        let target_pll = self
-            .config
-            .calculate_pll(self.config.default_freq)
-            .context("no PLL solution for the target frequency")?;
         // What each chip should answer. The registers answer as
         // written, except PLL_DIVIDER bit 31, the lock report
         // (LOCKED), which a healthy chip answers set after the ramp.
@@ -824,7 +866,7 @@ where
             let template = task.template.as_ref();
 
             // Reconstruct full version from rolling field
-            let full_version = version.apply_to_version(template.version.base());
+            let full_version = template.version.apply_masked(version);
 
             // Compute merkle root for this task's extranonce
             match task
@@ -1436,5 +1478,102 @@ mod tests {
             .expect("actor should drop its shutdown receiver");
         assert!(flags.reset_asserted.load(Ordering::SeqCst));
         assert!(flags.rail_disabled.load(Ordering::SeqCst));
+    }
+
+    /// Sink that records register commands and discards job commands.
+    #[derive(Default)]
+    struct RecordingSink {
+        registers: Vec<RegisterCommand>,
+    }
+
+    impl Sink<RegisterCommand> for RecordingSink {
+        type Error = io::Error;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: RegisterCommand) -> Result<(), io::Error> {
+            self.registers.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Sink<JobCommand> for RecordingSink {
+        type Error = io::Error;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _: JobCommand) -> Result<(), io::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn update_version_mask_writes_register_only_on_change() {
+        let flags = PeripheralFlags::default();
+        let peripherals = BoardPeripherals {
+            reset_line: Box::new(MockResetLine(flags.clone())),
+            voltage_regulator: Box::new(MockRegulator(flags)),
+        };
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let (reader, _channels) =
+            Reader::spawn(stream::pending::<Result<Response, std::io::Error>>());
+        let mut actor = Actor::new(
+            chip_config::bm1370(),
+            TopologySpec::single_domain(1),
+            event_tx,
+            Arc::new(RwLock::new(HashThreadStatus::default())),
+            RecordingSink::default(),
+            peripherals,
+            reader,
+        );
+
+        let narrow_mask = GeneralPurposeBits::from_mask(0x0000_e000);
+        // Changes mask from default 0xffff, repeats it, then disables rolling.
+        actor.update_version_mask(narrow_mask).await.unwrap();
+        actor.update_version_mask(narrow_mask).await.unwrap();
+        actor
+            .update_version_mask(GeneralPurposeBits::none())
+            .await
+            .unwrap();
+
+        let written: Vec<Register> = actor
+            .chip_commands
+            .registers
+            .iter()
+            .map(|cmd| match cmd {
+                RegisterCommand::WriteRegister(WriteRegister {
+                    destination: Destination::Broadcast,
+                    register,
+                }) => register.clone(),
+                other => panic!("unexpected register command: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            written,
+            [
+                Register::MidstateConfig(MidstateConfig::with_version_mask(narrow_mask.to_u16())),
+                Register::MidstateConfig(MidstateConfig::with_version_mask(0)),
+            ]
+        );
     }
 }

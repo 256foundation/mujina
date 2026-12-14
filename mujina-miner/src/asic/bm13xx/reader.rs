@@ -104,7 +104,7 @@ mod tests {
             nonce: 0x12345678,
             job_id,
             excess_difficulty: 0,
-            version: GeneralPurposeBits::new([0, 0]),
+            version: GeneralPurposeBits::none(),
             subcore_id: 0,
         }))
     }

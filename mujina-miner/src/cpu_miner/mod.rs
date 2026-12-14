@@ -9,6 +9,7 @@
 //!
 //! - `MUJINA_CPUMINER_THREADS=N` - Number of mining threads (presence enables)
 //! - `MUJINA_CPUMINER_DUTY=P` - Duty cycle percentage (default: 50)
+//! - `MUJINA_CPUMINER_START_NONCE=N` - Starting nonce, decimal or `0x` hex (default: 0)
 
 mod config;
 mod hasher;
