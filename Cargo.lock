@@ -1741,6 +1741,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "slotmap",
+ "stratum-local",
  "test-case",
  "thiserror",
  "time",
@@ -2775,6 +2776,15 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "stratum-local"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ed37f5bb74b28a6e4b218c39acea5d427f0f4cd50cdbe9612df49418decd804"
+dependencies = [
+ "tokio",
+]
 
 [[package]]
 name = "strsim"

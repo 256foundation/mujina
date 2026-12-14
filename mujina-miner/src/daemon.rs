@@ -5,6 +5,7 @@
 
 use std::env;
 
+use anyhow::Context as _;
 use tokio::signal::unix::{self, SignalKind};
 use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -19,7 +20,9 @@ use crate::{
         SourceCommand, SourceEvent,
         dummy::DummySource,
         forced_rate::{ForcedRateConfig, ForcedRateSource},
+        stratum_local::{StratumLocalConfig, StratumLocalSource},
         stratum_v1::StratumV1Source,
+        upstream::{Endpoint, Protocol},
     },
     scheduler::{self, SourceRegistration, ThreadRegistration},
     stratum_v1::{PoolConfig as StratumPoolConfig, TcpConnector},
@@ -97,103 +100,126 @@ impl Daemon {
         let backplane = Backplane::new(transport_rxs, thread_tx, board_reg_tx);
         self.tracker.spawn(backplane.run(self.shutdown.clone()));
 
-        // Create job source (Stratum v1 or Dummy)
+        // Create job source (Stratum v1, Stratum Local, or Dummy)
         // Controlled by environment variables:
-        // - MUJINA_POOL_URL: Pool address (e.g., stratum+tcp://localhost:3333)
-        // - MUJINA_POOL_USER: Worker username (optional, defaults to "mujina-testing")
-        // - MUJINA_POOL_PASS: Worker password (optional, defaults to "x")
+        // - MUJINA_POOL_URL: Pool address (e.g., stratum+tcp://localhost:3333,
+        //   stratum-local://localhost:3332, or stratum-local+unix:///run/sl/bitcoind.sock)
+        // - MUJINA_POOL_USER: Worker username / identity (optional, defaults to "mujina-testing")
+        // - MUJINA_POOL_PASS: Worker password (Stratum v1 only, defaults to "x")
+        // - MUJINA_PAYOUT: Optional comma-separated payout rules for Stratum Local
+        //   (<addr>[:<N>%|<N>bps|<N>ppm], omit for server-managed payouts)
+        // - MUJINA_GRAFFITI: Optional Open Mode coinbase graffiti for Stratum Local
+        //   (defaults to "/mujina/", set to "" to omit)
         let (source_event_tx, source_event_rx) = mpsc::channel::<SourceEvent>(100);
         let (source_cmd_tx, source_cmd_rx) = mpsc::channel(10);
 
         if let Ok(pool_url) = env::var("MUJINA_POOL_URL") {
-            // Use Stratum v1 source
+            let endpoint = Endpoint::parse(&pool_url).context("Failed to parse MUJINA_POOL_URL")?;
             let pool_user =
                 env::var("MUJINA_POOL_USER").unwrap_or_else(|_| "mujina-testing".to_string());
-            let pool_pass = env::var("MUJINA_POOL_PASS").unwrap_or_else(|_| "x".to_string());
+            let user_agent = "mujina-miner/0.1.0-alpha".to_string();
 
-            let stratum_config = StratumPoolConfig {
-                url: pool_url.clone(),
-                username: pool_user,
-                password: pool_pass,
-                user_agent: "mujina-miner/0.1.0-alpha".to_string(),
+            // Optionally wrap with ForcedRateSource for testing (shared across protocols).
+            let (pool_event_tx, pool_cmd_rx, forced_rate) = match ForcedRateConfig::from_env() {
+                Some(forced_rate_config) => {
+                    info!(
+                        rate = %forced_rate_config.target_rate,
+                        "Forced share rate wrapper enabled"
+                    );
+                    let (inner_event_tx, inner_event_rx) = mpsc::channel::<SourceEvent>(100);
+                    let (inner_cmd_tx, inner_cmd_rx) = mpsc::channel::<SourceCommand>(10);
+                    let forced_rate = ForcedRateSource::new(
+                        forced_rate_config,
+                        inner_event_rx,
+                        source_event_tx,
+                        inner_cmd_tx,
+                        source_cmd_rx,
+                        self.shutdown.clone(),
+                    );
+                    (inner_event_tx, inner_cmd_rx, Some(forced_rate))
+                }
+                None => (source_event_tx, source_cmd_rx, None),
             };
 
-            // Optionally wrap with ForcedRateSource for testing
-            if let Some(forced_rate_config) = ForcedRateConfig::from_env() {
-                info!(
-                    rate = %forced_rate_config.target_rate,
-                    "Forced share rate wrapper enabled"
-                );
+            let source_name = match endpoint.protocol {
+                Protocol::StratumLocal => {
+                    let payout = env::var("MUJINA_PAYOUT")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty());
+                    let graffiti = env::var("MUJINA_GRAFFITI").ok().map(String::into_bytes);
+                    info!(
+                        endpoint = %endpoint.transport,
+                        worker = %pool_user,
+                        has_payout = payout.is_some(),
+                        "Using Stratum Local source"
+                    );
+                    let sl_config = StratumLocalConfig {
+                        endpoint: endpoint.transport,
+                        worker: pool_user,
+                        payout,
+                        user_agent,
+                        graffiti,
+                    };
+                    let sl_source = StratumLocalSource::with_endpoint(
+                        sl_config,
+                        pool_cmd_rx,
+                        pool_event_tx,
+                        self.shutdown.clone(),
+                    );
+                    let name = sl_source.name();
+                    self.tracker.spawn(async move {
+                        if let Err(e) = sl_source.run().await {
+                            error!("Stratum Local source error: {}", e);
+                        }
+                    });
+                    name
+                }
+                Protocol::StratumV1 => {
+                    let pool_pass =
+                        env::var("MUJINA_POOL_PASS").unwrap_or_else(|_| "x".to_string());
+                    let stratum_config = StratumPoolConfig {
+                        url: pool_url.clone(),
+                        username: pool_user,
+                        password: pool_pass,
+                        user_agent,
+                    };
+                    let stratum_source = StratumV1Source::new(
+                        stratum_config,
+                        pool_cmd_rx,
+                        pool_event_tx,
+                        self.shutdown.clone(),
+                        Box::new(TcpConnector::new(pool_url.clone())),
+                    );
+                    let name = stratum_source.name();
+                    self.tracker.spawn(async move {
+                        if let Err(e) = stratum_source.run().await {
+                            error!("Stratum v1 source error: {}", e);
+                        }
+                    });
+                    name
+                }
+            };
 
-                // Create inner channels (stratum <-> wrapper)
-                let (inner_event_tx, inner_event_rx) = mpsc::channel::<SourceEvent>(100);
-                let (inner_cmd_tx, inner_cmd_rx) = mpsc::channel::<SourceCommand>(10);
+            let source_name = match forced_rate {
+                Some(forced_rate) => {
+                    self.tracker.spawn(async move {
+                        if let Err(e) = forced_rate.run().await {
+                            error!("Forced rate wrapper error: {}", e);
+                        }
+                    });
+                    format!("{} (forced-rate)", source_name)
+                }
+                None => source_name,
+            };
 
-                let stratum_source = StratumV1Source::new(
-                    stratum_config,
-                    inner_cmd_rx,
-                    inner_event_tx,
-                    self.shutdown.clone(),
-                    Box::new(TcpConnector::new(pool_url.clone())),
-                );
-                let stratum_name = stratum_source.name();
-
-                // Spawn stratum source
-                self.tracker.spawn(async move {
-                    if let Err(e) = stratum_source.run().await {
-                        error!("Stratum v1 source error: {}", e);
-                    }
-                });
-
-                // Create and spawn wrapper (uses outer channels from above)
-                let forced_rate = ForcedRateSource::new(
-                    forced_rate_config,
-                    inner_event_rx,
-                    source_event_tx,
-                    inner_cmd_tx,
-                    source_cmd_rx,
-                    self.shutdown.clone(),
-                );
-
-                source_reg_tx
-                    .send(SourceRegistration {
-                        name: format!("{} (forced-rate)", stratum_name),
-                        url: Some(pool_url.clone()),
-                        event_rx: source_event_rx,
-                        command_tx: source_cmd_tx,
-                    })
-                    .await?;
-
-                self.tracker.spawn(async move {
-                    if let Err(e) = forced_rate.run().await {
-                        error!("Forced rate wrapper error: {}", e);
-                    }
-                });
-            } else {
-                // Direct stratum source (no wrapper)
-                let stratum_source = StratumV1Source::new(
-                    stratum_config,
-                    source_cmd_rx,
-                    source_event_tx,
-                    self.shutdown.clone(),
-                    Box::new(TcpConnector::new(pool_url.clone())),
-                );
-
-                source_reg_tx
-                    .send(SourceRegistration {
-                        name: stratum_source.name(),
-                        url: Some(pool_url),
-                        event_rx: source_event_rx,
-                        command_tx: source_cmd_tx,
-                    })
-                    .await?;
-
-                self.tracker.spawn(async move {
-                    if let Err(e) = stratum_source.run().await {
-                        error!("Stratum v1 source error: {}", e);
-                    }
-                });
-            }
+            source_reg_tx
+                .send(SourceRegistration {
+                    name: source_name,
+                    url: Some(pool_url),
+                    event_rx: source_event_rx,
+                    command_tx: source_cmd_tx,
+                })
+                .await?;
         } else {
             // Use DummySource
             info!("Using dummy job source (set MUJINA_POOL_URL to use Stratum v1)");
