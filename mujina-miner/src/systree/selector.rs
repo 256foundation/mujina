@@ -65,11 +65,7 @@ impl Selector {
         self.segments
             .iter()
             .zip(names)
-            .all(|(segment, name)| match segment {
-                Segment::Name(expected) => expected == name,
-                Segment::Pattern(pattern) => matches_pattern(pattern, name),
-                Segment::Any => true,
-            })
+            .all(|(segment, name)| segment.matches(name))
     }
 
     /// Returns the branch on the way to a path that this selector
@@ -89,23 +85,47 @@ impl Selector {
         self.matches(&opening).then_some(opening)
     }
 
-    /// Reports whether this selector is more specific than another.
+    /// Reports whether this selector descends below a path, matching
+    /// the path with a proper prefix of its segments.
+    pub fn descends_below(&self, path: &Path) -> bool {
+        let names = path.segments();
+        if self.segments.len() <= names.len() {
+            return false;
+        }
+        self.segments[..names.len()]
+            .iter()
+            .zip(names)
+            .all(|(segment, name)| segment.matches(name))
+    }
+
+    /// Returns the unescaped text of each segment in the selector.
     ///
-    /// Compare segment by segment and let the leftmost difference
+    /// A bare wildcard yields `"*"`.
+    pub fn segments(&self) -> impl Iterator<Item = &str> {
+        self.segments.iter().map(Segment::as_str)
+    }
+
+    /// Compares how specifically two selectors pick a path.
+    ///
+    /// Compares segment by segment and lets the leftmost difference
     /// decide. A whole name beats a pattern, a pattern beats a bare
     /// wildcard, and between two patterns the one that spells out
     /// more characters wins. Two selectors of different lengths
     /// never match the same path, so the comparison only has to
     /// order the ones that do.
-    pub fn more_specific_than(&self, other: &Self) -> bool {
+    pub fn cmp_specificity(&self, other: &Self) -> Ordering {
         for (mine, theirs) in self.segments.iter().zip(&other.segments) {
             match mine.specificity().cmp(&theirs.specificity()) {
                 Ordering::Equal => continue,
-                Ordering::Greater => return true,
-                Ordering::Less => return false,
+                ordering => return ordering,
             }
         }
-        false
+        Ordering::Equal
+    }
+
+    /// Reports whether this selector is more specific than another.
+    pub fn more_specific_than(&self, other: &Self) -> bool {
+        self.cmp_specificity(other).is_gt()
     }
 
     /// Reports whether one of two selectors runs through the other.
@@ -153,17 +173,53 @@ impl Selector {
 }
 
 impl Segment {
+    /// Returns the unescaped text of this segment.
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Name(name) | Self::Pattern(name) => name,
+            Self::Any => ANY,
+        }
+    }
+
+    /// Reports whether this segment matches a path segment name.
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Name(expected) => expected == name,
+            Self::Pattern(pattern) => matches_pattern(pattern, name),
+            Self::Any => true,
+        }
+    }
+
     /// Returns how narrowly the segment picks a name.
     ///
     /// The first number sorts the three kinds and the second breaks
-    /// a tie between two patterns by how much each spells out.
+    /// a tie between two patterns by how many literal characters
+    /// each spells out.
     fn specificity(&self) -> (u8, usize) {
         match self {
             Self::Name(_) => (2, 0),
-            Self::Pattern(pattern) => (1, pattern.len() - pattern.matches(ANY).count()),
+            Self::Pattern(pattern) => (1, pattern.chars().filter(|&c| c != '*').count()),
             Self::Any => (0, 0),
         }
     }
+}
+
+/// Collapses runs of consecutive `*` characters into a single `*`.
+fn collapse_wildcards(name: &str) -> String {
+    let mut collapsed = String::with_capacity(name.len());
+    let mut prev_star = false;
+    for ch in name.chars() {
+        if ch == '*' {
+            if !prev_star {
+                collapsed.push('*');
+                prev_star = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_star = false;
+        }
+    }
+    collapsed
 }
 
 /// Reports whether a pattern of literals and `*` spells a name.
@@ -232,12 +288,15 @@ impl From<&Path> for Selector {
                 .segments()
                 .iter()
                 .map(|name| {
-                    if name == ANY {
-                        Segment::Any
-                    } else if name.contains(ANY) {
-                        Segment::Pattern(name.clone())
-                    } else {
+                    if !name.contains(ANY) {
                         Segment::Name(name.clone())
+                    } else {
+                        let collapsed = collapse_wildcards(name);
+                        if collapsed == ANY {
+                            Segment::Any
+                        } else {
+                            Segment::Pattern(collapsed)
+                        }
                     }
                 })
                 .collect(),
@@ -411,5 +470,54 @@ mod tests {
         begins: bool,
     ) {
         assert_eq!(selector(longer).starts_with(&selector(opening)), begins);
+    }
+
+    #[test]
+    fn consecutive_wildcards_collapse_during_parsing() {
+        assert_eq!(selector("/boards/**"), selector("/boards/*"));
+        assert_eq!(selector("/boards/***"), selector("/boards/*"));
+        assert_eq!(
+            selector("/boards/ember**00**"),
+            selector("/boards/ember*00*")
+        );
+        assert!(!selector("/boards/**").more_specific_than(&selector("/boards/*")));
+        assert!(!selector("/boards/*").more_specific_than(&selector("/boards/**")));
+        assert_eq!(selector("/boards/**").to_string(), "/boards/*");
+    }
+
+    #[test]
+    fn specificity_counts_characters_rather_than_utf8_bytes() {
+        // '\u{e9}' is two UTF-8 bytes but one character, so two ASCII
+        // characters beat it and one ASCII character ties with it.
+        let one_ascii = selector("/boards/a*");
+        let two_ascii = selector("/boards/ab*");
+        let one_non_ascii = selector("/boards/\u{e9}*");
+
+        assert!(two_ascii.more_specific_than(&one_non_ascii));
+        assert!(!one_non_ascii.more_specific_than(&one_ascii));
+        assert!(!one_ascii.more_specific_than(&one_non_ascii));
+    }
+
+    #[test]
+    fn segments_yields_unescaped_segment_text() {
+        let rule = selector("/boards/emberone-00-*/a~1b/*/target_voltage_v");
+        let parts: Vec<&str> = rule.segments().collect();
+
+        assert_eq!(
+            parts,
+            vec!["boards", "emberone-00-*", "a/b", "*", "target_voltage_v"]
+        );
+    }
+
+    #[test]
+    fn descends_below_detects_wildcards_beneath_a_path() {
+        let deep = selector("/boards/*/target_voltage_v/bogus");
+        let same = selector("/boards/*/target_voltage_v");
+        let shallow = selector("/boards/*");
+
+        assert!(deep.descends_below(&path("/boards/x/target_voltage_v")));
+        assert!(!same.descends_below(&path("/boards/x/target_voltage_v")));
+        assert!(!shallow.descends_below(&path("/boards/x/target_voltage_v")));
+        assert!(!deep.descends_below(&path("/fans/x/target_voltage_v")));
     }
 }

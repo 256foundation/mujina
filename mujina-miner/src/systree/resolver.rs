@@ -53,6 +53,16 @@ pub trait Resolver: Send + Sync {
     /// from, or `None` when no layer specifies the path.
     fn resolve(&self, path: &Path) -> Option<(Value, Origin)>;
 
+    /// Returns all matching values for a path, ordered from highest
+    /// precedence layer to lowest.
+    ///
+    /// The tree walks these candidates in order so a value that a
+    /// setting rejects falls through to lower layers before falling
+    /// back to the compiled default.
+    fn resolve_candidates(&self, path: &Path) -> Vec<(Value, Origin)> {
+        self.resolve(path).into_iter().collect()
+    }
+
     /// Reports whether an entry in any layer includes a member's
     /// own key, so the member stays while it is away.
     ///

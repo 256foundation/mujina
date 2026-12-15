@@ -1410,3 +1410,154 @@ fn a_kept_member_loses_its_fault() {
         Some(json!({"x": {"status": "absent", "target_voltage_v": 1.2}}))
     );
 }
+
+#[test]
+fn render_matching_renders_subtrees_for_wildcard_branches_and_markers() {
+    let tree = tree_over(Layers::holding(
+        "/boards/emberone-00-a/threads/0/target_power_fraction",
+        json!(0.75),
+    ));
+    let boards = tree.root().collection("boards");
+    let (board, _claim) = boards.member("emberone-00-a");
+    board.report("model", "EmberOne00".to_string());
+    let thread = board.child("threads").child("0");
+    thread.report("hashes_per_s", 1_000u64);
+    thread.setting("target_power_fraction", Some(1.0f64));
+
+    let (board_vals, board_origins) = tree.render_matching_with_origins(&rule("/boards/*"));
+    assert_eq!(
+        board_vals,
+        json!({
+            "/boards/emberone-00-a": {
+                "model": "EmberOne00",
+                "status": "present",
+                "threads": {
+                    "0": {
+                        "hashes_per_s": 1000,
+                        "target_power_fraction": 0.75,
+                    }
+                }
+            }
+        })
+    );
+    assert_eq!(
+        board_origins,
+        json!({
+            "/boards/emberone-00-a/threads/0/target_power_fraction": "admin"
+        })
+    );
+
+    let (thread_vals, thread_origins) =
+        tree.render_matching_with_origins(&rule("/boards/emberone-00-*/threads/*"));
+    assert_eq!(
+        thread_vals,
+        json!({
+            "/boards/emberone-00-a/threads/0": {
+                "hashes_per_s": 1000,
+                "target_power_fraction": 0.75,
+            }
+        })
+    );
+    assert_eq!(
+        thread_origins,
+        json!({
+            "/boards/emberone-00-a/threads/0/target_power_fraction": "admin"
+        })
+    );
+}
+
+#[test]
+fn a_wildcard_descending_below_a_leaf_attribute_is_refused() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    let (board, _claim) = tree.root().collection("boards").member("x");
+    board.setting("target_voltage", None::<Volts>);
+
+    let refused = tree.check(&rule("/boards/*/target_voltage_v/bogus"), &json!(1.2));
+
+    assert!(
+        matches!(&refused, Err(WriteError::NotABranch(at)) if *at == path("/boards/x/target_voltage_v")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_rejected_higher_layer_value_falls_through_to_a_valid_lower_layer() {
+    struct Stacked;
+    impl Resolver for Stacked {
+        fn resolve(&self, _path: &Path) -> Option<(Value, Origin)> {
+            Some((json!(9.0), Origin::Environment))
+        }
+        fn resolve_candidates(&self, _path: &Path) -> Vec<(Value, Origin)> {
+            vec![
+                (json!(9.0), Origin::Environment),
+                (json!(1.2), Origin::Admin),
+            ]
+        }
+        fn keeps_member(&self, _member: &Path) -> bool {
+            false
+        }
+    }
+
+    let tree = Tree::new(Arc::new(Stacked));
+    let target = tree.root().setting_checked(
+        "target_voltage",
+        Some(Volts(1.15)),
+        within(Volts(1.0)..=Volts(1.4)),
+    );
+
+    assert_eq!(target.get(), Some(Volts(1.2)));
+    assert_eq!(target.origin(), Origin::Admin);
+}
+
+#[test]
+fn read_guard_reads_report_setting_and_fault_together() {
+    let tree = tree_over(Layers::holding("/boards/x/target_voltage_v", json!(1.25)));
+    let boards = tree.root().collection("boards");
+    let (board, claim) = boards.member("x");
+    let voltage = board.report("voltage", Some(Volts(1.15)));
+    let target = board.setting("target_voltage", None::<Volts>);
+    let fault: Fault<String> = board.fault("fault", claim.status());
+    raise(&tree.root(), &fault);
+
+    let root = tree.root();
+    let guard = root.read();
+    assert_eq!(guard.get(&voltage), Some(Volts(1.15)));
+    assert_eq!(guard.get(&target), Some(Volts(1.25)));
+    assert_eq!(guard.get(&fault), Some(OVER_TEMPERATURE.to_string()));
+}
+
+#[tokio::test]
+async fn following_a_fault_streams_initial_raise_and_clear() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    let boards = tree.root().collection("boards");
+    let (_claim, fault) = claim_with_fault(&boards, "x");
+    let mut stream = fault.follow();
+
+    assert_eq!(stream.next().await, Some(None));
+
+    raise(&tree.root(), &fault);
+    assert_eq!(
+        stream.next().await,
+        Some(Some(OVER_TEMPERATURE.to_string()))
+    );
+
+    tree.clear_faults(&[rule("/boards/x/fault")]);
+    assert_eq!(stream.next().await, Some(None));
+}
+
+#[test]
+fn writing_a_report_twice_in_one_guard_notifies_once() {
+    let root = root();
+    let rpm = root.report("rpm", 0u32);
+    let mut watcher = rpm.subscribe();
+
+    {
+        let mut guard = root.write();
+        guard.set(&rpm, 1000);
+        guard.set(&rpm, 2000);
+    }
+
+    assert!(watcher.has_changed().unwrap());
+    assert_eq!(*watcher.borrow_and_update(), 2000);
+    assert!(!watcher.has_changed().unwrap());
+}

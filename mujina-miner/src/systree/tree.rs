@@ -48,6 +48,9 @@ pub enum WriteError {
     #[error("{0} is a branch of the tree, not a value")]
     Branch(Path),
 
+    #[error("{0} is a value, not a branch")]
+    NotABranch(Path),
+
     #[error("{0} refuses the value: {1}")]
     Refused(Path, #[source] ValueError),
 
@@ -58,6 +61,24 @@ pub enum WriteError {
         "the path crosses the saved entry {0}: a name is a value in one and a branch in the other"
     )]
     Crosses(Selector),
+}
+
+/// Write-locked transaction across validation, layer update, setting
+/// resolution, and fault clearing.
+///
+/// Subscribers are notified and removed attributes are dropped only
+/// after the transaction releases the lock.
+pub struct Transaction<'a> {
+    tree: &'a Tree,
+    contents: RwLockWriteGuard<'a, Contents>,
+    changed: Vec<Arc<dyn Attribute>>,
+    removed: Vec<Removed>,
+}
+
+/// Candidate setting values computed inside a [`Transaction`].
+pub struct Plan {
+    candidates: Candidates,
+    rejected: Vec<(Path, Origin, ValueError)>,
 }
 
 /// All attributes, in path order, so a subtree occupies a
@@ -115,45 +136,73 @@ impl Tree {
     /// Checks a value against each attribute matched by `selector`
     /// without storing it.
     ///
-    /// A selector naming one path has to name an attribute. A rule
-    /// can name attributes that do not exist yet, so passing
-    /// promises nothing about them. It does keep out a value that an
-    /// attribute here now refuses, and a rule for a value the daemon
-    /// reports or for a fault. Either kind of selector is refused
-    /// where it matches a branch that attributes lie under.
+    /// An exact selector must match an existing attribute. A wildcard
+    /// rule can match attributes that do not exist yet, so passing
+    /// checks nothing about future attributes. The check rejects
+    /// values refused by any matching attribute, rules targeting
+    /// reported attributes or faults, and rules descending below an
+    /// existing leaf attribute. Both exact and wildcard selectors fail
+    /// when they match a branch that contains attributes.
     pub fn check(&self, selector: &Selector, value: &Value) -> Result<(), WriteError> {
         let contents = self.hold_for_reading();
+        check_in(&contents.attributes, selector, value)
+    }
+
+    /// Runs an atomic configuration transaction under one write lock.
+    ///
+    /// Validation, layer updates, setting resolution, and fault
+    /// clearing all observe one consistent snapshot of the tree.
+    /// Subscribers are notified and removed attributes are dropped
+    /// only after the lock is released.
+    pub fn transact<T, E>(
+        &self,
+        f: impl FnOnce(&mut Transaction<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut tx = Transaction {
+            tree: self,
+            contents: self.hold_for_writing(),
+            changed: Vec::new(),
+            removed: Vec::new(),
+        };
+        let result = f(&mut tx);
+        let Transaction {
+            contents,
+            changed,
+            removed,
+            ..
+        } = tx;
+        drop(contents);
+        for attribute in changed {
+            attribute.notify();
+        }
+        drop(removed);
+        result
+    }
+
+    /// Reports whether an exact path exists as a branch in the tree.
+    pub fn has_branch(&self, path: &Path) -> bool {
+        let contents = self.hold_for_reading();
         let attributes = &contents.attributes;
-
-        let exact = selector.as_path();
-        if let Some(path) = &exact
-            && let Some(attribute) = attributes.get(path)
+        if attributes
+            .get(path)
+            .is_some_and(|attribute| attribute.kind().is_branch())
         {
-            return attribute
-                .admit_json(value)
-                .map(drop)
-                .map_err(|e| WriteError::Refused(path.clone(), e));
+            return true;
         }
-
-        if let Some(branch) = attributes.keys().find_map(|path| selector.branch_of(path)) {
-            return Err(WriteError::Branch(branch));
-        }
-        if let Some(path) = exact {
-            return Err(WriteError::NoSuchAttribute(path));
-        }
-
         attributes
-            .iter()
-            .filter(|(path, _)| selector.matches(path))
-            .try_for_each(|(path, attribute)| {
-                // A rule stands for attributes yet to come, and a
-                // clear is for one fault as it is now.
-                let admitted = match attribute.kind() {
-                    AttributeKind::Fault => Err(ValueError::ClearOnly),
-                    _ => attribute.admit_json(value).map(drop),
-                };
-                admitted.map_err(|e| WriteError::Refused(path.clone(), e))
-            })
+            .range::<Path, _>((Bound::Excluded(path), Bound::Unbounded))
+            .next()
+            .is_some_and(|(next, _)| next.starts_with(path))
+    }
+
+    /// Reports whether a selector matches at least one branch in the
+    /// tree.
+    pub fn has_branch_matching(&self, selector: &Selector) -> bool {
+        let contents = self.hold_for_reading();
+        contents.attributes.iter().any(|(path, attribute)| {
+            selector.branch_of(path).is_some()
+                || (attribute.kind().is_branch() && selector.matches(path))
+        })
     }
 
     /// Checks the pairs of settings a change to the layers would
@@ -229,22 +278,40 @@ impl Tree {
         self.render_matching_with_origins(selector).0
     }
 
-    /// Returns the value of each attribute a selector matches, and
-    /// the layer each setting among them came from, both keyed by
+    /// Returns the value or subtree of each node a selector matches,
+    /// and the layer each setting among them came from, both keyed by
     /// full path.
     ///
-    /// The two documents come from one instant, as those of
-    /// [`render_with_origins`](Self::render_with_origins) do.
+    /// When a selector matches a branch or marker, that entry contains
+    /// the nested subtree below it while `origins` maps each setting
+    /// under it by full path. The two documents come from one instant,
+    /// as those of [`render_with_origins`](Self::render_with_origins)
+    /// do.
     pub fn render_matching_with_origins(&self, selector: &Selector) -> (Value, Value) {
         let contents = self.hold_for_reading();
+        let mut matched = BTreeSet::new();
+        for path in contents.attributes.keys() {
+            if selector.matches(path) {
+                matched.insert(path.clone());
+            } else if let Some(branch) = selector.branch_of(path) {
+                matched.insert(branch);
+            }
+        }
+
         let mut values = serde_json::Map::new();
         let mut origins = serde_json::Map::new();
-
-        let matching = contents.attributes.iter();
-        for (path, attribute) in matching.filter(|(path, _)| selector.matches(path)) {
-            values.insert(path.to_string(), attribute.to_json());
-            if let Some(origin) = attribute.origin() {
-                origins.insert(path.to_string(), origin.as_str().into());
+        for path in matched {
+            if let Some(rendered) = render_json(&contents.attributes, &path) {
+                values.insert(path.to_string(), rendered);
+            }
+            for (attr_path, attribute) in contents
+                .attributes
+                .range(&path..)
+                .take_while(|(attr_path, _)| attr_path.starts_with(&path))
+            {
+                if let Some(origin) = attribute.origin() {
+                    origins.insert(attr_path.to_string(), origin.as_str().into());
+                }
             }
         }
 
@@ -323,13 +390,20 @@ impl Tree {
 
     /// Returns the value a setting would take from the layers.
     ///
-    /// A value the setting rejects gets a warning and gives the
-    /// default.
+    /// Walks matching layers from highest to lowest. A value the
+    /// setting rejects gets a warning and falls through to the next
+    /// lower layer, reaching the default only if no layer supplies an
+    /// accepted value.
     fn candidate(&self, path: &Path, setting: &dyn Attribute) -> Candidate {
-        Candidate::of(setting, self.resolver.resolve(path)).unwrap_or_else(|e| {
-            warn!(%path, error = %e, "rejecting a configured value");
-            Candidate::Default
-        })
+        for (value, origin) in self.resolver.resolve_candidates(path) {
+            match setting.admit_json(&value) {
+                Ok(admitted) => return Candidate::Supplied(admitted, origin),
+                Err(e) => {
+                    warn!(%path, layer = %origin, error = %e, "rejecting a configured value");
+                }
+            }
+        }
+        Candidate::Default
     }
 
     /// Stores the candidates of a change, once the pairs it reaches
@@ -546,6 +620,243 @@ impl Tree {
     pub(super) fn hold_for_writing(&self) -> RwLockWriteGuard<'_, Contents> {
         self.contents.write()
     }
+}
+
+impl Transaction<'_> {
+    /// Checks a value against each attribute matched by `selector`.
+    pub fn check(&self, selector: &Selector, value: &Value) -> Result<(), WriteError> {
+        check_in(&self.contents.attributes, selector, value)
+    }
+
+    /// Reports whether a selector matches a fault attribute.
+    pub fn is_fault(&self, selector: &Selector) -> bool {
+        selector.as_path().is_some_and(|path| {
+            self.contents
+                .attributes
+                .get(&path)
+                .is_some_and(|attribute| attribute.kind() == AttributeKind::Fault)
+        })
+    }
+
+    /// Validates all attached settings against a candidate layer
+    /// lookup.
+    ///
+    /// Returns each setting that rejects the value supplied for its
+    /// path.
+    pub fn check_layer<'a>(
+        &self,
+        lookup: impl Fn(&Path) -> Option<&'a Value>,
+    ) -> Result<(), Vec<WriteError>> {
+        let refusals: Vec<_> = self
+            .contents
+            .attributes
+            .iter()
+            .filter(|(_, attribute)| attribute.kind() == AttributeKind::Setting)
+            .filter_map(|(path, setting)| {
+                let value = lookup(path)?;
+                setting
+                    .admit_json(value)
+                    .err()
+                    .map(|e| WriteError::Refused(path.clone(), e))
+            })
+            .collect();
+        if refusals.is_empty() {
+            Ok(())
+        } else {
+            Err(refusals)
+        }
+    }
+
+    /// Computes candidate values for settings matching any of
+    /// `selectors`.
+    pub fn plan_matching(
+        &self,
+        selectors: &[Selector],
+        resolve: impl Fn(&Path) -> Vec<(Value, Origin)>,
+    ) -> Plan {
+        self.plan(
+            |path| selectors.iter().any(|selector| selector.matches(path)),
+            resolve,
+        )
+    }
+
+    /// Computes candidate values for each setting in the tree.
+    pub fn plan_all(&self, resolve: impl Fn(&Path) -> Vec<(Value, Origin)>) -> Plan {
+        self.plan(|_| true, resolve)
+    }
+
+    /// Checks all pairs reached by a plan, returning any refusals.
+    pub fn check_pairs(&self, plan: &Plan) -> Result<(), Vec<WriteError>> {
+        self.check_pairs_if(plan, |_| true)
+    }
+
+    /// Checks pairs reached by a plan where at least one member's
+    /// resulting origin satisfies `include_origin`.
+    pub fn check_pairs_if(
+        &self,
+        plan: &Plan,
+        include_origin: impl Fn(Origin) -> bool,
+    ) -> Result<(), Vec<WriteError>> {
+        let origin_of = |member: &Path| match plan.candidates.get(member) {
+            Some(Candidate::Supplied(_, origin)) => Some(*origin),
+            Some(Candidate::Default) => Some(Origin::Builtin),
+            None => self
+                .contents
+                .attributes
+                .get(member)
+                .and_then(|attribute| attribute.origin()),
+        };
+
+        let refusals: Vec<_> = pair::refusals(&self.contents.pairs, &plan.candidates)
+            .into_iter()
+            .filter(|(pair, _)| {
+                pair.members()
+                    .iter()
+                    .any(|member| origin_of(member).is_some_and(&include_origin))
+            })
+            .map(|(pair, reason)| {
+                let [first, second] = pair.members().clone();
+                WriteError::RefusedTogether(first, second, reason)
+            })
+            .collect();
+        if refusals.is_empty() {
+            Ok(())
+        } else {
+            Err(refusals)
+        }
+    }
+
+    /// Stores a plan whose pairs have already passed validation and
+    /// prunes any kept members no longer referenced by configuration.
+    pub fn commit_checked(&mut self, plan: Plan) {
+        log_rejected(&plan.rejected);
+        for (path, candidate) in plan.candidates {
+            if let Some(attribute) = self.contents.attributes.get(&path)
+                && attribute.store(candidate)
+            {
+                self.mark_changed(attribute.clone());
+            }
+        }
+        let pruned = self.tree.prune(&mut self.contents);
+        self.removed.extend(pruned);
+    }
+
+    /// Stores a plan through `settle`, falling back conflicting
+    /// lower-layer pairs to their defaults, and prunes unreferenced
+    /// kept members.
+    pub fn commit_settling(&mut self, plan: Plan) {
+        log_rejected(&plan.rejected);
+        let changed = self.tree.settle(&self.contents, plan.candidates);
+        for attribute in changed {
+            self.mark_changed(attribute);
+        }
+        let pruned = self.tree.prune(&mut self.contents);
+        self.removed.extend(pruned);
+    }
+
+    /// Clears each fault at `faults` within this transaction.
+    pub fn clear_faults(&mut self, faults: &[Selector]) {
+        let cleared: Vec<_> = faults
+            .iter()
+            .filter_map(Selector::as_path)
+            .filter_map(|path| self.contents.attributes.get(&path).cloned())
+            .flat_map(|fault| fault.clear())
+            .collect();
+        for attribute in cleared {
+            self.mark_changed(attribute);
+        }
+    }
+
+    fn plan(
+        &self,
+        names: impl Fn(&Path) -> bool,
+        resolve: impl Fn(&Path) -> Vec<(Value, Origin)>,
+    ) -> Plan {
+        let mut candidates = Candidates::new();
+        let mut rejected = Vec::new();
+        for (path, setting) in &self.contents.attributes {
+            if setting.kind() != AttributeKind::Setting || !names(path) {
+                continue;
+            }
+            let mut chosen = Candidate::Default;
+            for (value, origin) in resolve(path) {
+                match setting.admit_json(&value) {
+                    Ok(admitted) => {
+                        chosen = Candidate::Supplied(admitted, origin);
+                        break;
+                    }
+                    Err(e) => rejected.push((path.clone(), origin, e)),
+                }
+            }
+            candidates.insert(path.clone(), chosen);
+        }
+        Plan {
+            candidates,
+            rejected,
+        }
+    }
+
+    fn mark_changed(&mut self, attribute: Arc<dyn Attribute>) {
+        if !self
+            .changed
+            .iter()
+            .any(|existing| same(existing, &attribute))
+        {
+            self.changed.push(attribute);
+        }
+    }
+}
+
+/// Logs configured values rejected during candidate planning.
+fn log_rejected(rejected: &[(Path, Origin, ValueError)]) {
+    for (path, origin, error) in rejected {
+        warn!(%path, layer = %origin, %error, "rejecting a configured value");
+    }
+}
+
+/// Checks a value against each attribute matched by `selector` in
+/// `attributes`.
+fn check_in(
+    attributes: &AttributeMap,
+    selector: &Selector,
+    value: &Value,
+) -> Result<(), WriteError> {
+    let exact = selector.as_path();
+    if let Some(path) = &exact
+        && let Some(attribute) = attributes.get(path)
+    {
+        return attribute
+            .admit_json(value)
+            .map(drop)
+            .map_err(|e| WriteError::Refused(path.clone(), e));
+    }
+
+    if let Some(branch) = attributes.keys().find_map(|path| selector.branch_of(path)) {
+        return Err(WriteError::Branch(branch));
+    }
+    if let Some(path) = exact {
+        return Err(WriteError::NoSuchAttribute(path));
+    }
+    if let Some(leaf) = attributes
+        .iter()
+        .filter(|(_, attribute)| !attribute.kind().is_branch())
+        .find_map(|(path, _)| selector.descends_below(path).then_some(path))
+    {
+        return Err(WriteError::NotABranch(leaf.clone()));
+    }
+
+    attributes
+        .iter()
+        .filter(|(path, _)| selector.matches(path))
+        .try_for_each(|(path, attribute)| {
+            // A rule stands for attributes yet to come, and a
+            // clear is for one fault as it is now.
+            let admitted = match attribute.kind() {
+                AttributeKind::Fault => Err(ValueError::ClearOnly),
+                _ => attribute.admit_json(value).map(drop),
+            };
+            admitted.map_err(|e| WriteError::Refused(path.clone(), e))
+        })
 }
 
 /// Inserts an attribute into a locked attribute map.

@@ -4,9 +4,43 @@ use std::sync::Arc;
 
 use parking_lot::{RwLockReadGuard, RwLockWriteGuard};
 
-use super::attribute::{Attribute, AttributeValue, Report};
+use super::attribute::{Attribute, AttributeValue, Report, SettingValue};
 use super::fault::Fault;
+use super::setting::Setting;
 use super::tree::{AttributeMap, Contents, Tree};
+
+/// An attribute handle whose current value can be read under a guard.
+pub trait Readable {
+    /// Value stored in the attribute.
+    type Value;
+
+    /// Returns the current value of the attribute.
+    fn read_value(&self) -> Self::Value;
+}
+
+impl<T: AttributeValue> Readable for Report<T> {
+    type Value = T;
+
+    fn read_value(&self) -> T {
+        self.get()
+    }
+}
+
+impl<T: SettingValue> Readable for Setting<T> {
+    type Value = T;
+
+    fn read_value(&self) -> T {
+        self.get()
+    }
+}
+
+impl<T: AttributeValue> Readable for Fault<T> {
+    type Value = Option<T>;
+
+    fn read_value(&self) -> Option<T> {
+        self.get()
+    }
+}
 
 /// Guard that keeps the tree locked for writing.
 ///
@@ -39,19 +73,33 @@ impl WriteGuard<'_> {
     /// Writes a value to an attribute.
     pub fn set<T: AttributeValue>(&mut self, attribute: &Report<T>, value: T) {
         if let Some(unwoken) = attribute.store(value) {
-            self.changed.push(unwoken);
+            self.mark_changed(unwoken);
         }
     }
 
     /// Raises a fault for a reason, and marks its member faulted.
     pub fn raise<T: AttributeValue>(&mut self, fault: &Fault<T>, reason: T) {
-        self.changed.extend(fault.set(Some(reason)));
+        for unwoken in fault.set(Some(reason)) {
+            self.mark_changed(unwoken);
+        }
     }
 
     /// Reads the current value of an attribute, including any writes
     /// made through this guard.
-    pub fn get<T: AttributeValue>(&self, attribute: &Report<T>) -> T {
-        attribute.get()
+    pub fn get<A: Readable>(&self, attribute: &A) -> A::Value {
+        attribute.read_value()
+    }
+
+    /// Records a changed attribute once so each subscriber wakes at
+    /// most once.
+    fn mark_changed(&mut self, attribute: Arc<dyn Attribute>) {
+        if !self
+            .changed
+            .iter()
+            .any(|existing| std::ptr::addr_eq(Arc::as_ptr(existing), Arc::as_ptr(&attribute)))
+        {
+            self.changed.push(attribute);
+        }
     }
 }
 
@@ -76,9 +124,9 @@ impl<'a> ReadGuard<'a> {
 }
 
 impl ReadGuard<'_> {
-    /// Returns the current value of an attribute.
-    pub fn get<T: AttributeValue>(&self, attribute: &Report<T>) -> T {
-        attribute.get()
+    /// Returns the current value of a report, setting, or fault.
+    pub fn get<A: Readable>(&self, attribute: &A) -> A::Value {
+        attribute.read_value()
     }
 
     /// Returns a reference to the tree's attribute map.
