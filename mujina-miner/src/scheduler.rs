@@ -73,6 +73,11 @@ type ShareStream = StreamMap<TaskId, ReceiverStream<Share>>;
 /// Window duration for per-thread hashrate estimation.
 const HASHRATE_WINDOW: Duration = Duration::from_secs(5 * 60);
 
+/// Relative change in a thread's declared expected hashrate that resets
+/// its target-sizing estimator so `share_target` adapts immediately
+/// rather than waiting out [`HASHRATE_WINDOW`].
+const EXPECTED_SHIFT_THRESHOLD: f64 = 0.25;
+
 /// Fallback timeout for the startup gate, armed when the enumeration-complete
 /// signal arrives. Keeps a board that never reports its hashrate from blocking
 /// the first source broadcast forever.
@@ -183,9 +188,64 @@ struct ThreadEntry {
     thread: Box<dyn HashThread>,
     hashrate: HashrateEstimator,
 
+    /// Estimator used to size `HashTask.share_target`.
+    ///
+    /// Reset when `expected` shifts substantially so share difficulty
+    /// adapts immediately without disturbing `hashrate` telemetry.
+    target_hashrate: HashrateEstimator,
+
     /// Hashrate the thread declared via `ExpectedHashRate`, `None` until its
     /// first report.
     expected: Option<HashRate>,
+}
+
+impl ThreadEntry {
+    fn new(thread: Box<dyn HashThread>) -> Self {
+        Self {
+            thread,
+            hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
+            target_hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
+            expected: None,
+        }
+    }
+
+    fn record_work(&mut self, work: crate::types::Work) {
+        self.hashrate.record(work);
+        self.target_hashrate.record(work);
+    }
+
+    /// Updates the thread's declared expected hashrate and returns
+    /// whether this was the thread's first report.
+    fn update_expected(&mut self, rate: HashRate) -> bool {
+        let first_report = self.expected.is_none();
+        if let Some(previous) = self.expected
+            && expected_shifted_substantially(previous, rate)
+        {
+            self.target_hashrate = HashrateEstimator::new(HASHRATE_WINDOW);
+        }
+        self.expected = Some(rate);
+        first_report
+    }
+
+    /// Returns the hashrate used to compute `HashTask.share_target`
+    /// for this thread.
+    fn sizing_hashrate(&mut self) -> HashRate {
+        self.target_hashrate
+            .settled_hashrate()
+            .or(self.expected)
+            .unwrap_or_default()
+    }
+}
+
+/// Returns whether `next` shifted from `previous` by more than
+/// [`EXPECTED_SHIFT_THRESHOLD`] or transitioned to or from zero.
+fn expected_shifted_substantially(previous: HashRate, next: HashRate) -> bool {
+    let prev = previous.as_megahashes();
+    let curr = next.as_megahashes();
+    if prev == 0.0 || curr == 0.0 {
+        return prev != curr;
+    }
+    (curr - prev).abs() / prev > EXPECTED_SHIFT_THRESHOLD
 }
 
 /// Core scheduler state.
@@ -525,9 +585,7 @@ impl Scheduler {
 
         let (assigned_threads, excess_threads) = eligible.split_at(usable_count);
 
-        for (&(thread_id, hashrate), extranonce_range) in
-            assigned_threads.iter().zip(extranonce_slices)
-        {
+        for (&(thread_id, _), extranonce_range) in assigned_threads.iter().zip(extranonce_slices) {
             let starting_extranonce = Some(extranonce_range.start());
             let Some(entry) = self.threads.get_mut(thread_id) else {
                 error!(
@@ -538,6 +596,7 @@ impl Scheduler {
                 continue;
             };
 
+            let hashrate = entry.sizing_hashrate();
             let share_target = Self::compute_scheduler_target(hashrate, template.share_target);
 
             // Create share channel for this task
@@ -636,9 +695,9 @@ impl Scheduler {
             "Share found"
         );
 
-        // Feed share work to per-thread hashrate estimator
+        // Feed share work to per-thread hashrate estimators
         if let Some(entry) = self.threads.get_mut(task_entry.thread_id) {
-            entry.hashrate.record(share.expected_work);
+            entry.record_work(share.expected_work);
         }
 
         // Check if share meets source threshold
@@ -718,8 +777,7 @@ impl Scheduler {
                 let Some(entry) = self.threads.get_mut(thread_id) else {
                     return;
                 };
-                let first_report = entry.expected.is_none();
-                entry.expected = Some(rate);
+                let first_report = entry.update_expected(rate);
                 let name = entry.thread.name().to_string();
                 trace!(
                     thread = %name,
@@ -762,11 +820,7 @@ impl Scheduler {
             .expect("Thread missing event receiver");
 
         let thread_name = thread.name().to_string();
-        let thread_id = self.threads.insert(ThreadEntry {
-            thread,
-            hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
-            expected: None,
-        });
+        let thread_id = self.threads.insert(ThreadEntry::new(thread));
         self.startup_gate.record_registered();
         thread_events.insert(thread_id, ReceiverStream::new(event_rx));
         debug!(thread = %thread_name, "Thread registered");
@@ -804,11 +858,7 @@ impl Scheduler {
                 .threads
                 .get_mut(thread_id)
                 .expect("thread present for cached-job assignment");
-            entry
-                .hashrate
-                .settled_hashrate()
-                .or(entry.expected)
-                .unwrap_or_default()
+            entry.sizing_hashrate()
         };
 
         for (source_id, source) in self.sources.iter() {
@@ -1531,6 +1581,7 @@ mod tests {
             scheduler.threads.insert(ThreadEntry {
                 thread: Box::new(StubThread::new(format!("stub-{i}"), tasks.clone())),
                 hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
+                target_hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
                 expected: Some(HashRate::from_megahashes(1.0)),
             });
         }
@@ -1714,6 +1765,7 @@ mod tests {
                 scheduler.threads.insert(ThreadEntry {
                     thread: Box::new(make_test_cpu_thread(format!("cpu-{i}"))),
                     hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
+                    target_hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
                     expected: Some(HashRate::from_megahashes(1.0)),
                 })
             })
@@ -1917,16 +1969,19 @@ mod tests {
         let slow_id = scheduler.threads.insert(ThreadEntry {
             thread: Box::new(make_test_cpu_thread("slow")),
             hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
+            target_hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
             expected: Some(HashRate::from_megahashes(1.0)),
         });
         let fast_a = scheduler.threads.insert(ThreadEntry {
             thread: Box::new(make_test_cpu_thread("fast-a")),
             hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
+            target_hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
             expected: Some(HashRate::from_terahashes(1.0)),
         });
         let fast_b = scheduler.threads.insert(ThreadEntry {
             thread: Box::new(make_test_cpu_thread("fast-b")),
             hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
+            target_hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
             expected: Some(HashRate::from_gigahashes(500.0)),
         });
 
@@ -2018,5 +2073,114 @@ mod tests {
         assert_eq!(scheduler.sources[source_id].idle_threads, 1);
         scheduler.handle_clear_jobs(source_id, &mut share_channels);
         assert_eq!(scheduler.sources[source_id].idle_threads, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn share_target_adapts_immediately_after_large_expected_hashrate_shift() {
+        use crate::asic::hash_thread::{HashThreadCapabilities, HashThreadStatus};
+
+        struct DummyThread;
+
+        #[async_trait::async_trait]
+        impl HashThread for DummyThread {
+            fn name(&self) -> &str {
+                "dummy"
+            }
+            fn capabilities(&self) -> &HashThreadCapabilities {
+                unimplemented!()
+            }
+            async fn configure(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn update_task(
+                &mut self,
+                _new_task: HashTask,
+            ) -> anyhow::Result<Option<HashTask>> {
+                Ok(None)
+            }
+            async fn replace_task(
+                &mut self,
+                _new_task: HashTask,
+            ) -> anyhow::Result<Option<HashTask>> {
+                Ok(None)
+            }
+            async fn go_idle(&mut self) -> anyhow::Result<Option<HashTask>> {
+                Ok(None)
+            }
+            fn take_event_receiver(&mut self) -> Option<mpsc::Receiver<HashThreadEvent>> {
+                None
+            }
+            fn status(&self) -> HashThreadStatus {
+                HashThreadStatus::default()
+            }
+        }
+
+        let mut entry = ThreadEntry::new(Box::new(DummyThread));
+        let high = HashRate::from_terahashes(1.0);
+        let low = HashRate::from_gigahashes(100.0);
+        let very_hard = Difficulty::from(1_000_000).to_target();
+
+        assert!(entry.update_expected(high));
+        // Settle the estimator with samples at ~1 TH/s (1 share/sec).
+        let share_work = MEASUREMENT_SHARE_RATE.to_target(high).to_work();
+        for _ in 0..12 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            entry.record_work(share_work);
+        }
+        assert!(entry.target_hashrate.is_settled());
+        let before_target = Scheduler::compute_scheduler_target(entry.sizing_hashrate(), very_hard);
+        assert_eq!(
+            before_target,
+            Scheduler::compute_scheduler_target(entry.target_hashrate.hashrate(), very_hard)
+        );
+
+        // Small expected change (<=25%) preserves the settled
+        // estimator.
+        assert!(!entry.update_expected(HashRate::from_gigahashes(900.0)));
+        assert!(entry.target_hashrate.is_settled());
+
+        // Large downward shift (10x) resets the sizing window so
+        // share_target immediately eases for 100 GH/s while measured
+        // telemetry retains its samples.
+        assert!(!entry.update_expected(low));
+        assert!(!entry.target_hashrate.is_settled());
+        assert!(entry.hashrate.is_settled());
+        assert_eq!(entry.sizing_hashrate(), low);
+        let after_drop_target =
+            Scheduler::compute_scheduler_target(entry.sizing_hashrate(), very_hard);
+        assert_eq!(
+            after_drop_target,
+            Scheduler::compute_scheduler_target(low, very_hard)
+        );
+        assert!(after_drop_target > before_target);
+
+        // Settle at low rate, then jump 10x back up. share_target
+        // hardens immediately instead of flooding at 10x
+        // FLOOD_CAP_RATE.
+        let low_work = MEASUREMENT_SHARE_RATE.to_target(low).to_work();
+        for _ in 0..12 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            entry.record_work(low_work);
+        }
+        assert!(entry.target_hashrate.is_settled());
+        assert!(!entry.update_expected(high));
+        assert!(!entry.target_hashrate.is_settled());
+        assert_eq!(entry.sizing_hashrate(), high);
+        let after_jump_target =
+            Scheduler::compute_scheduler_target(entry.sizing_hashrate(), Target::MAX);
+        assert_eq!(
+            after_jump_target,
+            Scheduler::compute_scheduler_target(high, Target::MAX)
+        );
+
+        // Shifting to/from zero also resets the sizing estimator.
+        for _ in 0..12 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            entry.record_work(share_work);
+        }
+        assert!(entry.target_hashrate.is_settled());
+        assert!(!entry.update_expected(HashRate::default()));
+        assert!(!entry.target_hashrate.is_settled());
+        assert_eq!(entry.sizing_hashrate(), HashRate::default());
     }
 }
