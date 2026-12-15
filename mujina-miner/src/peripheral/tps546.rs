@@ -228,7 +228,7 @@ impl<I2C: I2c> Tps546<I2C> {
         trace!("Setting FREQUENCY: {}kHz", self.config.frequency_switch_khz);
         self.write_word(
             PmbusCommand::FrequencySwitch,
-            self.int_to_slinear11(self.config.frequency_switch_khz),
+            self.int_to_slinear11(self.config.frequency_switch_khz)?,
         )
         .await?;
 
@@ -240,7 +240,7 @@ impl<I2C: I2c> Tps546<I2C> {
             );
             self.write_word(
                 PmbusCommand::VinUvWarnLimit,
-                self.float_to_slinear11(self.config.vin_uv_warn_limit.volts()),
+                self.float_to_slinear11(self.config.vin_uv_warn_limit.volts())?,
             )
             .await?;
         }
@@ -248,14 +248,14 @@ impl<I2C: I2c> Tps546<I2C> {
         trace!("Setting VIN_ON: {:.2}V", self.config.vin_on.volts());
         self.write_word(
             PmbusCommand::VinOn,
-            self.float_to_slinear11(self.config.vin_on.volts()),
+            self.float_to_slinear11(self.config.vin_on.volts())?,
         )
         .await?;
 
         trace!("Setting VIN_OFF: {:.2}V", self.config.vin_off.volts());
         self.write_word(
             PmbusCommand::VinOff,
-            self.float_to_slinear11(self.config.vin_off.volts()),
+            self.float_to_slinear11(self.config.vin_off.volts())?,
         )
         .await?;
 
@@ -265,7 +265,7 @@ impl<I2C: I2c> Tps546<I2C> {
         );
         self.write_word(
             PmbusCommand::VinOvFaultLimit,
-            self.float_to_slinear11(self.config.vin_ov_fault_limit.volts()),
+            self.float_to_slinear11(self.config.vin_ov_fault_limit.volts())?,
         )
         .await?;
 
@@ -283,7 +283,7 @@ impl<I2C: I2c> Tps546<I2C> {
         trace!("Setting VOUT SCALE: {:.2}", self.config.vout_scale_loop);
         self.write_word(
             PmbusCommand::VoutScaleLoop,
-            self.float_to_slinear11(self.config.vout_scale_loop),
+            self.float_to_slinear11(self.config.vout_scale_loop)?,
         )
         .await?;
 
@@ -374,7 +374,7 @@ impl<I2C: I2c> Tps546<I2C> {
         );
         self.write_word(
             PmbusCommand::IoutOcWarnLimit,
-            self.float_to_slinear11(self.config.iout_oc_warn_limit),
+            self.float_to_slinear11(self.config.iout_oc_warn_limit)?,
         )
         .await?;
 
@@ -384,7 +384,7 @@ impl<I2C: I2c> Tps546<I2C> {
         );
         self.write_word(
             PmbusCommand::IoutOcFaultLimit,
-            self.float_to_slinear11(self.config.iout_oc_fault_limit),
+            self.float_to_slinear11(self.config.iout_oc_fault_limit)?,
         )
         .await?;
 
@@ -403,7 +403,7 @@ impl<I2C: I2c> Tps546<I2C> {
         trace!("Setting OT_WARN_LIMIT: {} degC", self.config.ot_warn_limit);
         self.write_word(
             PmbusCommand::OtWarnLimit,
-            self.int_to_slinear11(self.config.ot_warn_limit),
+            self.int_to_slinear11(self.config.ot_warn_limit)?,
         )
         .await?;
 
@@ -413,7 +413,7 @@ impl<I2C: I2c> Tps546<I2C> {
         );
         self.write_word(
             PmbusCommand::OtFaultLimit,
-            self.int_to_slinear11(self.config.ot_fault_limit),
+            self.int_to_slinear11(self.config.ot_fault_limit)?,
         )
         .await?;
 
@@ -429,14 +429,14 @@ impl<I2C: I2c> Tps546<I2C> {
         trace!("Setting TON_DELAY: {}ms", self.config.ton_delay);
         self.write_word(
             PmbusCommand::TonDelay,
-            self.int_to_slinear11(self.config.ton_delay),
+            self.int_to_slinear11(self.config.ton_delay)?,
         )
         .await?;
 
         trace!("Setting TON_RISE: {}ms", self.config.ton_rise);
         self.write_word(
             PmbusCommand::TonRise,
-            self.int_to_slinear11(self.config.ton_rise),
+            self.int_to_slinear11(self.config.ton_rise)?,
         )
         .await?;
 
@@ -446,7 +446,7 @@ impl<I2C: I2c> Tps546<I2C> {
         );
         self.write_word(
             PmbusCommand::TonMaxFaultLimit,
-            self.int_to_slinear11(self.config.ton_max_fault_limit),
+            self.int_to_slinear11(self.config.ton_max_fault_limit)?,
         )
         .await?;
 
@@ -463,14 +463,14 @@ impl<I2C: I2c> Tps546<I2C> {
         trace!("Setting TOFF_DELAY: {}ms", self.config.toff_delay);
         self.write_word(
             PmbusCommand::ToffDelay,
-            self.int_to_slinear11(self.config.toff_delay),
+            self.int_to_slinear11(self.config.toff_delay)?,
         )
         .await?;
 
         trace!("Setting TOFF_FALL: {}ms", self.config.toff_fall);
         self.write_word(
             PmbusCommand::ToffFall,
-            self.int_to_slinear11(self.config.toff_fall),
+            self.int_to_slinear11(self.config.toff_fall)?,
         )
         .await?;
 
@@ -1287,12 +1287,12 @@ impl<I2C: I2c> Tps546<I2C> {
         linear11::to_float(value) as i32
     }
 
-    fn float_to_slinear11(&self, value: f32) -> u16 {
-        linear11::from_float(value)
+    fn float_to_slinear11(&self, value: f32) -> Result<u16> {
+        Ok(linear11::from_float(value)?)
     }
 
-    fn int_to_slinear11(&self, value: i32) -> u16 {
-        linear11::from_float(value as f32)
+    fn int_to_slinear11(&self, value: i32) -> Result<u16> {
+        Ok(linear11::from_float(value as f32)?)
     }
 
     /// Get VOUT_MODE with caching to avoid redundant I2C reads
