@@ -124,7 +124,7 @@ impl ChipConfig {
                 for post_div2 in (1..=post_div1).rev() {
                     let fb_div_f =
                         (post_div1 * post_div2) as f32 * target_mhz * ref_div as f32 / CRYSTAL_MHZ;
-                    let fb_div = fb_div_f.round() as u8;
+                    let fb_div = fb_div_f.round() as u16;
 
                     if fb_div < params.fb_div_min || fb_div > params.fb_div_max {
                         continue;
@@ -222,9 +222,9 @@ pub fn bm1370() -> ChipConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct PllParams {
     /// Minimum feedback divider considered during search.
-    pub fb_div_min: u8,
+    pub fb_div_min: u16,
     /// Maximum feedback divider considered during search.
-    pub fb_div_max: u8,
+    pub fb_div_max: u16,
     /// Minimum valid VCO frequency (MHz).
     pub vco_min_mhz: f32,
     /// Maximum valid VCO frequency (MHz).
@@ -240,7 +240,7 @@ mod tests {
     use crate::asic::bm13xx::register::VcoSel;
 
     /// A captured ramp write: PLL enabled, VCO in the low range.
-    const fn low(fb_div: u8, ref_div: u8, post_div: u8) -> PllDivider {
+    const fn low(fb_div: u16, ref_div: u8, post_div: u8) -> PllDivider {
         PllDivider {
             locked: false,
             pll_en: true,
@@ -253,7 +253,7 @@ mod tests {
     }
 
     /// A captured ramp write: PLL enabled, VCO at or above 2400 MHz.
-    const fn high(fb_div: u8, ref_div: u8, post_div: u8) -> PllDivider {
+    const fn high(fb_div: u16, ref_div: u8, post_div: u8) -> PllDivider {
         PllDivider {
             vco_sel: VcoSel::High,
             ..low(fb_div, ref_div, post_div)

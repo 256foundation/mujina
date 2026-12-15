@@ -209,8 +209,8 @@ pub struct PllDivider {
     /// VCO range select (VCOSEL, bit 28), derived from the
     /// dividers.
     pub vco_sel: VcoSel,
-    /// Feedback divider.
-    pub fb_div: u8,
+    /// 12-bit feedback divider (bits 27-16).
+    pub fb_div: u16,
     /// Reference divider (typically 1 or 2).
     pub ref_div: u8,
     /// Post divider, encoded as `((post_div1-1) << 4) | (post_div2-1)`.
@@ -220,8 +220,13 @@ pub struct PllDivider {
 impl PllDivider {
     /// Builds an enabled [`PllDivider`] with `vco_sel` derived from
     /// the dividers.
-    pub fn new(fb_div: u8, ref_div: u8, post_div: u8) -> Self {
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ref_div` is zero.
+    pub fn new(fb_div: u16, ref_div: u8, post_div: u8) -> Self {
         const VCO_SEL_THRESHOLD_MHZ: f32 = 2400.0;
+        assert!(ref_div > 0, "PLL reference divider must be non-zero");
 
         let vco_mhz = fb_div as f32 * CRYSTAL_MHZ / ref_div as f32;
         let vco_sel = if vco_mhz >= VCO_SEL_THRESHOLD_MHZ {
@@ -241,12 +246,14 @@ impl PllDivider {
     }
 
     pub fn encode(&self, dst: &mut BytesMut) {
-        let flags = (self.locked as u8) << 7
+        let fb_div = self.fb_div & 0x0fff;
+        let byte0 = (self.locked as u8) << 7
             | (self.pll_en as u8) << 6
             | (self.bypass as u8) << 5
-            | ((self.vco_sel == VcoSel::High) as u8) << 4;
-        dst.put_u8(flags);
-        dst.put_u8(self.fb_div);
+            | ((self.vco_sel == VcoSel::High) as u8) << 4
+            | (fb_div >> 8) as u8;
+        dst.put_u8(byte0);
+        dst.put_u8(fb_div as u8);
         dst.put_u8(self.ref_div);
         dst.put_u8(self.post_div);
     }
@@ -261,7 +268,7 @@ impl PllDivider {
             } else {
                 VcoSel::Low
             },
-            fb_div: bytes[1],
+            fb_div: u16::from(bytes[0] & 0x0f) << 8 | u16::from(bytes[1]),
             ref_div: bytes[2],
             post_div: bytes[3],
         }
@@ -380,15 +387,21 @@ pub struct Log2Difficulty {
 }
 
 impl Log2Difficulty {
-    /// Floor an arbitrary difficulty to the nearest power-of-2
-    /// ASIC difficulty.
+    /// Floors an arbitrary difficulty to the nearest representable
+    /// power-of-2 ASIC difficulty.
     ///
-    /// The conversion is lossy: non-power-of-2 difficulties are
-    /// rounded down. This ensures the actual nonce rate is at least
-    /// as high as the rate implied by the input difficulty.
+    /// The conversion is lossy. Non-power-of-2 difficulties round down
+    /// so the actual nonce rate is at least as high as the rate implied
+    /// by the input difficulty. Difficulties above 2^32 clamp to 2^32
+    /// so the exponent matches the 32-bit hardware `TICKET_MASK`.
     pub fn from_difficulty(difficulty: Difficulty) -> Self {
+        const MAX_EXPONENT: u8 = 32;
         let d = difficulty.as_f64();
-        let exponent = if d >= 1.0 { d.log2().floor() as u8 } else { 0 };
+        let exponent = if d >= 1.0 {
+            d.log2().floor().min(f64::from(MAX_EXPONENT)) as u8
+        } else {
+            0
+        };
         Self { exponent }
     }
 
@@ -441,13 +454,15 @@ pub struct MiscControl {
 }
 
 impl MiscControl {
+    const UNEXPLAINED_MASK: u32 = 0x0fff_0000;
+
     /// Returns the value factory firmware writes during bring-up
     /// to switch nonce reporting on ("open core" in the
     /// references).
     pub fn reporting_enabled(model: ChipModel) -> Self {
         let report_enables = match model {
             ChipModel::BM1362 => [true, true, false, true],
-            _ => [true; 4],
+            ChipModel::BM1366 | ChipModel::BM1370 => [true; 4],
         };
         Self {
             report_enables,
@@ -457,7 +472,7 @@ impl MiscControl {
     }
 
     pub fn encode(&self, dst: &mut BytesMut) {
-        let mut value = self.unexplained | self.power_on as u32;
+        let mut value = (self.unexplained & Self::UNEXPLAINED_MASK) | self.power_on as u32;
         for (i, enabled) in self.report_enables.iter().enumerate() {
             value |= (*enabled as u32) << (28 + i);
         }
@@ -472,7 +487,7 @@ impl MiscControl {
         }
         Self {
             report_enables,
-            unexplained: value & 0x0fff_0000,
+            unexplained: value & Self::UNEXPLAINED_MASK,
             power_on: (value & 0xffff) as u16,
         }
     }
@@ -506,14 +521,23 @@ pub struct UartBaud {
 }
 
 impl UartBaud {
+    const UNEXPLAINED_MASK: u32 = 0xefff_00ff;
+
     /// Returns the register selecting the representable baud rate
     /// nearest `target`, following observed firmware, which picks
     /// the nearest rate even when it is above the target. Bit 28
     /// is clear and the unexplained bits hold their observed value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `target` is zero.
     pub fn for_baud(target: u32) -> Self {
-        let steps = (CRYSTAL_MHZ * 1_000_000.0 / (8.0 * target as f32)).round() as u8;
+        assert!(target > 0, "target baud rate must be non-zero");
+        let divider = (CRYSTAL_MHZ * 1_000_000.0 / (8.0 * target as f32) - 1.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
         Self {
-            divider: steps.saturating_sub(1),
+            divider,
             bit28: false,
             unexplained: 0x0130_0000,
         }
@@ -525,7 +549,9 @@ impl UartBaud {
     }
 
     pub fn encode(&self, dst: &mut BytesMut) {
-        let value = (self.bit28 as u32) << 28 | self.unexplained | (self.divider as u32) << 8;
+        let value = (self.bit28 as u32) << 28
+            | (self.unexplained & Self::UNEXPLAINED_MASK)
+            | (self.divider as u32) << 8;
         dst.put_u32(value);
     }
 
@@ -534,7 +560,7 @@ impl UartBaud {
         Self {
             divider: (value >> 8) as u8,
             bit28: value >> 28 & 1 == 1,
-            unexplained: value & 0xefff_00ff,
+            unexplained: value & Self::UNEXPLAINED_MASK,
         }
     }
 }
@@ -565,6 +591,8 @@ pub struct UartRelay {
 }
 
 impl UartRelay {
+    const UNEXPLAINED_MASK: u32 = 0xfffc;
+
     /// Returns the value written to domain-boundary chips: both
     /// directions relayed, with the domain's gap count. The only
     /// shape observed in captured traffic.
@@ -579,7 +607,7 @@ impl UartRelay {
 
     pub fn encode(&self, dst: &mut BytesMut) {
         let word = (self.gap_count as u32) << 16
-            | self.unexplained
+            | (self.unexplained & Self::UNEXPLAINED_MASK)
             | (self.response_relay as u32) << 1
             | self.command_relay as u32;
         dst.put_u32(word);
@@ -589,7 +617,7 @@ impl UartRelay {
         let word = u32::from_be_bytes(bytes);
         Self {
             gap_count: (word >> 16) as u16,
-            unexplained: word & 0xfffc,
+            unexplained: word & Self::UNEXPLAINED_MASK,
             response_relay: word >> 1 & 1 == 1,
             command_relay: word & 1 == 1,
         }
@@ -634,6 +662,8 @@ pub struct CoreCommand {
 }
 
 impl CoreCommand {
+    const UNEXPLAINED_MASK: u32 = 0x2000;
+
     /// Returns a write switching the nonce bin overflow control on
     /// or off, using the values observed in captures (0xEE on,
     /// 0xEF off).
@@ -666,7 +696,7 @@ impl CoreCommand {
             | (self.core_id as u32) << 16
             | (self.write as u32) << 15
             | (self.rd_done as u32) << 14
-            | self.unexplained
+            | (self.unexplained & Self::UNEXPLAINED_MASK)
             | (u8::from(self.reg) as u32 & 0x1f) << 8
             | self.value as u32;
         dst.put_u32(word);
@@ -680,7 +710,7 @@ impl CoreCommand {
             core_id: (word >> 16 & 0xff) as u8,
             write: word >> 15 & 1 == 1,
             rd_done: word >> 14 & 1 == 1,
-            unexplained: word & 0x2000,
+            unexplained: word & Self::UNEXPLAINED_MASK,
             reg: CoreRegister::from((word >> 8 & 0x1f) as u8),
             value: (word & 0xff) as u8,
         }
@@ -731,6 +761,8 @@ pub struct AnalogMux {
 }
 
 impl AnalogMux {
+    const UNEXPLAINED_MASK: u32 = !0xf;
+
     /// Returns the selection factory firmware makes during
     /// bring-up; each model selects a different input.
     pub fn bring_up(model: ChipModel) -> Self {
@@ -739,7 +771,7 @@ impl AnalogMux {
                 diode_select: 0x3,
                 unexplained: 0,
             },
-            _ => Self {
+            ChipModel::BM1366 | ChipModel::BM1370 => Self {
                 diode_select: 0x2,
                 unexplained: 0,
             },
@@ -747,14 +779,14 @@ impl AnalogMux {
     }
 
     pub fn encode(&self, dst: &mut BytesMut) {
-        dst.put_u32(self.unexplained | self.diode_select as u32 & 0xf);
+        dst.put_u32((self.unexplained & Self::UNEXPLAINED_MASK) | (self.diode_select as u32 & 0xf));
     }
 
     pub fn decode(bytes: [u8; 4]) -> Self {
         let value = u32::from_be_bytes(bytes);
         Self {
             diode_select: (value & 0xf) as u8,
-            unexplained: value & !0xf,
+            unexplained: value & Self::UNEXPLAINED_MASK,
         }
     }
 }
@@ -782,6 +814,8 @@ pub struct IoDriverStrength {
 }
 
 impl IoDriverStrength {
+    const UNEXPLAINED_MASK: u32 = 0xfff0_0000;
+
     /// Returns the baseline strength: every output at 1.
     pub fn normal() -> Self {
         Self {
@@ -805,7 +839,7 @@ impl IoDriverStrength {
     }
 
     pub fn encode(&self, dst: &mut BytesMut) {
-        let value = self.unexplained
+        let value = (self.unexplained & Self::UNEXPLAINED_MASK)
             | (self.response_out as u32) << 16
             | (self.clock_out as u32) << 12
             | (self.reset_out as u32) << 8
@@ -822,7 +856,7 @@ impl IoDriverStrength {
             reset_out: (value >> 8 & 0xf) as u8,
             clock_out: (value >> 12 & 0xf) as u8,
             response_out: (value >> 16 & 0xf) as u8,
-            unexplained: value & 0xfff0_0000,
+            unexplained: value & Self::UNEXPLAINED_MASK,
         }
     }
 }
@@ -856,6 +890,8 @@ pub struct MidstateConfig {
 }
 
 impl MidstateConfig {
+    const UNEXPLAINED_MASK: u32 = 0x0fff_0000;
+
     /// Returns the automatic midstate configuration for the given
     /// 16-bit version-rolling mask.
     pub fn with_version_mask(version_mask: u16) -> Self {
@@ -878,7 +914,7 @@ impl MidstateConfig {
         let value = (self.auto_gen as u32) << 31
             | (self.version_fix as u32) << 30
             | (self.midstate_gen as u32 & 0x3) << 28
-            | self.unexplained
+            | (self.unexplained & Self::UNEXPLAINED_MASK)
             | self.version_mask as u32;
         dst.put_u32(value);
     }
@@ -888,7 +924,7 @@ impl MidstateConfig {
         Self {
             version_mask: (value & 0xffff) as u16,
             midstate_gen: (value >> 28 & 0x3) as u8,
-            unexplained: value & 0x0fff_0000,
+            unexplained: value & Self::UNEXPLAINED_MASK,
             version_fix: value >> 30 & 1 == 1,
             auto_gen: value >> 31 & 1 == 1,
         }
@@ -928,7 +964,7 @@ impl SoftResetControl {
     pub fn defaults(model: ChipModel) -> Self {
         match model {
             ChipModel::BM1362 => Self(0x0000_0000),
-            _ => Self(0x0007_0000),
+            ChipModel::BM1366 | ChipModel::BM1370 => Self(0x0007_0000),
         }
     }
 
@@ -937,7 +973,7 @@ impl SoftResetControl {
     pub fn core_reset(model: ChipModel) -> Self {
         match model {
             ChipModel::BM1362 => Self(0x0000_0002),
-            _ => Self(0x0007_01F0),
+            ChipModel::BM1366 | ChipModel::BM1370 => Self(0x0007_01F0),
         }
     }
 
@@ -950,9 +986,10 @@ impl SoftResetControl {
     }
 }
 
-// Newtypes for registers no source decomposes into bit fields. Each
-// holds its four wire bytes verbatim, so a value in code reads the
-// same as it does in a capture.
+// Newtypes for registers stored as raw wire bytes, either because no
+// source decomposes them or because the driver does not use their
+// fields yet. Storing the four wire bytes verbatim keeps values in
+// code matching what appears in captures.
 macro_rules! opaque_register {
     ($($(#[$meta:meta])* $name:ident),* $(,)?) => {
         $(
@@ -1067,6 +1104,28 @@ mod log2_difficulty_tests {
         let diff = Log2Difficulty::from_difficulty(Difficulty::from(256_u64));
         let expected = Difficulty::from(256_u64).to_target().to_work();
         assert_eq!(diff.to_work(), expected);
+    }
+
+    #[test]
+    fn clamps_above_2_pow_32_to_match_ticket_mask() {
+        let diff = Log2Difficulty::from_difficulty(Difficulty::from(1_u64 << 40));
+        assert_eq!(diff.exponent(), 32);
+        assert_eq!(diff.to_difficulty(), Difficulty::from(1_u64 << 32));
+        assert_eq!(
+            diff.to_work(),
+            Difficulty::from(1_u64 << 32).to_target().to_work()
+        );
+        assert_eq!(TicketMask::new(diff).to_wire_bytes(), [0xff; 4]);
+    }
+
+    #[test]
+    fn clamps_at_and_above_2_pow_64_without_shift_overflow() {
+        for raw in [Difficulty::from_f64(2.0_f64.powi(64)), Difficulty::MAX] {
+            let diff = Log2Difficulty::from_difficulty(raw);
+            assert_eq!(diff.exponent(), 32);
+            assert_eq!(diff.to_difficulty(), Difficulty::from(1_u64 << 32));
+            assert_eq!(TicketMask::new(diff).to_wire_bytes(), [0xff; 4]);
+        }
     }
 }
 
@@ -1220,7 +1279,7 @@ mod pll_divider_tests {
         // matches the bracket. The threshold rule is `>=`, so a
         // target that hits the boundary exactly picks the high range.
         const REF_DIV: u8 = 2;
-        let fb_div_for = |vco_mhz: f32| (vco_mhz * REF_DIV as f32 / CRYSTAL_MHZ) as u8;
+        let fb_div_for = |vco_mhz: f32| (vco_mhz * REF_DIV as f32 / CRYSTAL_MHZ) as u16;
 
         let cases = [
             (2000.0, VcoSel::Low),  // below
@@ -1236,6 +1295,46 @@ mod pll_divider_tests {
                 target_vco,
             );
         }
+    }
+
+    #[test]
+    fn round_trips_twelve_bit_fb_div() {
+        let original = PllDivider {
+            locked: true,
+            pll_en: true,
+            bypass: false,
+            vco_sel: VcoSel::High,
+            fb_div: 0x0abc,
+            ref_div: 0x02,
+            post_div: 0x31,
+        };
+        let mut buf = BytesMut::new();
+        original.encode(&mut buf);
+        assert_eq!(&buf[..], &[0xda, 0xbc, 0x02, 0x31]);
+        round_trip(original);
+    }
+
+    #[test]
+    fn encode_masks_fb_div_to_twelve_bits() {
+        let pll = PllDivider {
+            locked: false,
+            pll_en: false,
+            bypass: false,
+            vco_sel: VcoSel::Low,
+            fb_div: 0xfabc,
+            ref_div: 0x01,
+            post_div: 0x00,
+        };
+        let mut buf = BytesMut::new();
+        pll.encode(&mut buf);
+        // Upper 4 bits of fb_div must not spill into the flag nibble.
+        assert_eq!(&buf[..], &[0x0a, 0xbc, 0x01, 0x00]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-zero")]
+    fn new_panics_on_zero_ref_div() {
+        let _ = PllDivider::new(100, 0, 0x00);
     }
 }
 
@@ -1309,6 +1408,34 @@ mod uart_baud_tests {
         UartBaud::for_baud(115_200).encode(&mut buf);
         assert_eq!(&buf[..], &RESET);
     }
+
+    #[test]
+    fn for_baud_reaches_max_divider_255() {
+        // 25 MHz / (8 * 256) = 12,207 baud selects divider 255; lower
+        // targets clamp to 255 as well.
+        assert_eq!(UartBaud::for_baud(12_207).divider, 255);
+        assert_eq!(UartBaud::for_baud(9_600).divider, 255);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-zero")]
+    fn for_baud_panics_on_zero_target() {
+        let _ = UartBaud::for_baud(0);
+    }
+
+    #[test]
+    fn encode_masks_unexplained_bits() {
+        let reg = UartBaud {
+            divider: 0x1a,
+            bit28: false,
+            unexplained: u32::MAX,
+        };
+        let mut buf = BytesMut::new();
+        reg.encode(&mut buf);
+        let decoded = UartBaud::decode(buf[..].try_into().unwrap());
+        assert_eq!(decoded.divider, 0x1a);
+        assert!(!decoded.bit28);
+    }
 }
 
 #[cfg(test)]
@@ -1359,6 +1486,24 @@ mod midstate_config_tests {
             version_fix: true,
             auto_gen: false,
         });
+    }
+
+    #[test]
+    fn encode_masks_unexplained_bits() {
+        let reg = MidstateConfig {
+            version_mask: 0x1234,
+            midstate_gen: 1,
+            unexplained: u32::MAX,
+            version_fix: false,
+            auto_gen: false,
+        };
+        let mut buf = BytesMut::new();
+        reg.encode(&mut buf);
+        let decoded = MidstateConfig::decode(buf[..].try_into().unwrap());
+        assert_eq!(decoded.version_mask, 0x1234);
+        assert_eq!(decoded.midstate_gen, 1);
+        assert!(!decoded.version_fix);
+        assert!(!decoded.auto_gen);
     }
 }
 
@@ -1428,6 +1573,18 @@ mod analog_mux_tests {
             unexplained: 0x1234_5670,
         });
     }
+
+    #[test]
+    fn encode_masks_unexplained_bits() {
+        let reg = AnalogMux {
+            diode_select: 0x2,
+            unexplained: u32::MAX,
+        };
+        let mut buf = BytesMut::new();
+        reg.encode(&mut buf);
+        let decoded = AnalogMux::decode(buf[..].try_into().unwrap());
+        assert_eq!(decoded.diode_select, 0x2);
+    }
 }
 
 #[cfg(test)]
@@ -1454,6 +1611,22 @@ mod uart_relay_tests {
             response_relay: false,
             command_relay: true,
         });
+    }
+
+    #[test]
+    fn encode_masks_unexplained_bits() {
+        let reg = UartRelay {
+            gap_count: 0x004f,
+            unexplained: u32::MAX,
+            response_relay: false,
+            command_relay: false,
+        };
+        let mut buf = BytesMut::new();
+        reg.encode(&mut buf);
+        let decoded = UartRelay::decode(buf[..].try_into().unwrap());
+        assert_eq!(decoded.gap_count, 0x004f);
+        assert!(!decoded.response_relay);
+        assert!(!decoded.command_relay);
     }
 }
 
@@ -1485,5 +1658,29 @@ mod core_command_tests {
             reg: CoreRegister::Unknown(0x1f),
             value: 0xee,
         });
+    }
+
+    #[test]
+    fn encode_masks_unexplained_bits() {
+        let reg = CoreCommand {
+            all: false,
+            num: 0x01,
+            core_id: 0x02,
+            write: false,
+            rd_done: false,
+            unexplained: u32::MAX,
+            reg: CoreRegister::ClockDelay,
+            value: 0x08,
+        };
+        let mut buf = BytesMut::new();
+        reg.encode(&mut buf);
+        let decoded = CoreCommand::decode(buf[..].try_into().unwrap());
+        assert!(!decoded.all);
+        assert_eq!(decoded.num, 0x01);
+        assert_eq!(decoded.core_id, 0x02);
+        assert!(!decoded.write);
+        assert!(!decoded.rd_done);
+        assert_eq!(decoded.reg, CoreRegister::ClockDelay);
+        assert_eq!(decoded.value, 0x08);
     }
 }
