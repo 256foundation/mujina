@@ -459,7 +459,8 @@ bitflags! {
         const IOUT = 0x4000;
         const INPUT = 0x2000;
         const MFR = 0x1000;
-        const PGOOD = 0x0800;
+        /// Active-low `POWER_GOOD#` bit, set when power is not good.
+        const POWER_GOOD_N = 0x0800;
         const FANS = 0x0400;
         const OTHER = 0x0200;
         const UNKNOWN = 0x0100;
@@ -483,7 +484,7 @@ bitflags! {
         const VOUT_UV_WARN = 0x20;
         const VOUT_UV_FAULT = 0x10;
         const VOUT_MAX = 0x08;
-        const TON_MAX_FAULT = 0x02;
+        const TON_MAX_FAULT = 0x04;
         const VOUT_MIN = 0x01;
     }
 }
@@ -623,7 +624,7 @@ impl StatusDecoder {
             StatusWord::IOUT => "IOUT fault/warning",
             StatusWord::INPUT => "INPUT fault/warning",
             StatusWord::MFR => "MFR specific",
-            StatusWord::PGOOD => "PGOOD",
+            StatusWord::POWER_GOOD_N => "POWER_GOOD# (not good)",
             StatusWord::FANS => "FAN fault/warning",
             StatusWord::OTHER => "OTHER",
             StatusWord::UNKNOWN => "UNKNOWN",
@@ -970,7 +971,7 @@ fn extract_5bit_exponent(raw_exp: u8) -> i8 {
 
 /// SLINEAR11 data format conversion
 pub mod linear11 {
-    use super::extract_5bit_exponent;
+    use super::{PMBusError, extract_5bit_exponent};
 
     const EXPONENT_SHIFT: u8 = 11;
     const MANTISSA_MASK: u16 = 0x07FF;
@@ -1000,35 +1001,43 @@ pub mod linear11 {
         mantissa as f32 * 2.0_f32.powi(exponent)
     }
 
-    /// Convert floating point to SLINEAR11 format
-    pub fn from_float(value: f32) -> u16 {
+    /// Converts a floating-point value to SLINEAR11 format.
+    ///
+    /// Returns [`PMBusError::ValueOutOfRange`] for non-finite values
+    /// or values outside the signed 11-bit mantissa and 5-bit exponent
+    /// range (`-1024 * 2^15`--`1023 * 2^15`).
+    pub fn from_float(value: f32) -> Result<u16, PMBusError> {
+        if !value.is_finite() {
+            return Err(PMBusError::ValueOutOfRange);
+        }
         if value == 0.0 {
-            return 0;
+            return Ok(0);
         }
 
-        let mut best_exp = 0i8;
-        let mut best_error = f32::MAX;
+        let mut best: Option<(i8, i32, f32)> = None;
 
         for exp in -16i8..=15 {
-            let mantissa_f = value / 2.0_f32.powi(exp as i32);
+            let scale = 2.0_f32.powi(exp as i32);
+            let mantissa_f = (value / scale).round();
 
-            if (-1024.0..1024.0).contains(&mantissa_f) {
-                let mantissa = mantissa_f.round() as i32;
-                let reconstructed = mantissa as f32 * 2.0_f32.powi(exp as i32);
-                let error = (reconstructed - value).abs();
+            if !(-1024.0..=1023.0).contains(&mantissa_f) {
+                continue;
+            }
 
-                if error < best_error {
-                    best_error = error;
-                    best_exp = exp;
-                }
+            let mantissa = mantissa_f as i32;
+            let reconstructed = mantissa as f32 * scale;
+            let error = (reconstructed - value).abs();
+
+            if best.is_none_or(|(_, _, best_error)| error < best_error) {
+                best = Some((exp, mantissa, error));
             }
         }
 
-        let mantissa = (value / 2.0_f32.powi(best_exp as i32)).round() as i32;
+        let (best_exp, mantissa, _) = best.ok_or(PMBusError::ValueOutOfRange)?;
         let exp_bits = (best_exp as u16) & 0x1F;
         let mant_bits = (mantissa as u16) & MANTISSA_MASK;
 
-        (exp_bits << EXPONENT_SHIFT) | mant_bits
+        Ok((exp_bits << EXPONENT_SHIFT) | mant_bits)
     }
 }
 
@@ -1192,5 +1201,89 @@ mod tests {
 
         // Should be close but not necessarily exact due to different precision
         assert!((l16_voltage.value() - voltage.value()).abs() < 0.01);
+    }
+
+    #[test]
+    fn linear11_from_float_does_not_wrap_near_mantissa_boundary() {
+        for (input, expected) in [
+            (15.995_f32, 16.0_f32),
+            (7.997_f32, 8.0_f32),
+            (31.99_f32, 32.0_f32),
+            (1023.6_f32, 1024.0_f32),
+        ] {
+            let encoded = linear11::from_float(input).expect("in-range value");
+            let decoded = linear11::to_float(encoded);
+            assert!(
+                decoded > 0.0 && (decoded - expected).abs() < 0.01,
+                "input {input} encoded as 0x{encoded:04x} -> {decoded}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn linear11_from_float_handles_zero_negative_and_extrema() {
+        assert_eq!(linear11::from_float(0.0).unwrap(), 0);
+        assert_eq!(linear11::from_float(-0.0).unwrap(), 0);
+
+        let min_exp0 = linear11::from_float(-1024.0).unwrap();
+        assert_eq!(linear11::to_float(min_exp0), -1024.0);
+
+        let neg = linear11::from_float(-15.995).unwrap();
+        assert!((linear11::to_float(neg) + 16.0).abs() < 0.01);
+
+        let neg_small = linear11::from_float(-1.5).unwrap();
+        assert_eq!(linear11::to_float(neg_small), -1.5);
+
+        let max_pos = 1023.0_f32 * 2.0_f32.powi(15);
+        assert_eq!(
+            linear11::to_float(linear11::from_float(max_pos).unwrap()),
+            max_pos
+        );
+
+        let min_neg = -1024.0_f32 * 2.0_f32.powi(15);
+        assert_eq!(
+            linear11::to_float(linear11::from_float(min_neg).unwrap()),
+            min_neg
+        );
+    }
+
+    #[test]
+    fn linear11_from_float_rejects_non_finite_and_overflow() {
+        let max_overflow = 1023.5_f32 * 2.0_f32.powi(15);
+        let min_overflow = -1024.5_f32 * 2.0_f32.powi(15);
+
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            max_overflow,
+            min_overflow,
+            1e20,
+            -1e20,
+        ] {
+            assert!(
+                matches!(linear11::from_float(bad), Err(PMBusError::ValueOutOfRange)),
+                "expected ValueOutOfRange for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_vout_ton_max_fault_is_bit_2() {
+        assert_eq!(StatusVout::TON_MAX_FAULT.bits(), 0x04);
+        assert_eq!(
+            StatusDecoder::decode_status_vout(0x04),
+            vec!["failed to start"]
+        );
+        assert!(StatusDecoder::decode_status_vout(0x02).is_empty());
+    }
+
+    #[test]
+    fn status_word_power_good_n_signals_not_good() {
+        assert_eq!(StatusWord::POWER_GOOD_N.bits(), 0x0800);
+        assert_eq!(
+            StatusDecoder::decode_status_word(0x0800),
+            vec!["POWER_GOOD# (not good)"]
+        );
     }
 }
