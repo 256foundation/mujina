@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use tokio::sync::watch;
+use tokio_stream::wrappers::WatchStream;
 
 use super::attribute::{
     Attribute, AttributeKind, AttributeValue, Candidate, Report, ValueError, store_quietly,
@@ -37,6 +38,11 @@ impl<T: AttributeValue> Fault<T> {
     /// A client's clear tells the component that it may try again.
     pub fn subscribe(&self) -> watch::Receiver<Option<T>> {
         self.cell.value.subscribe()
+    }
+
+    /// Returns a stream of the current fault and each later change.
+    pub fn follow(&self) -> WatchStream<Option<T>> {
+        WatchStream::new(self.cell.value.subscribe())
     }
 
     pub(super) fn new(status: Report<MemberStatus>, check: Option<Check>) -> Self {
