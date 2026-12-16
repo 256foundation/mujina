@@ -21,7 +21,7 @@ use crate::{
     asic::{
         bm13xx::{
             self, chip_config,
-            peripherals::{BoardPeripherals, ResetLine},
+            peripherals::{self, BoardPeripherals, ResetLine},
             register::ChipModel,
             thread::BM13xxThread,
             topology::TopologySpec,
@@ -179,24 +179,16 @@ async fn create_from_usb(
         ..
     } = hardware;
 
-    let mut hash_consumer = regulator.consumer("hash thread");
-    hash_consumer
-        .set_voltage(Voltage::from_volts(1.15)..=*CORE_VOLTAGE_LIMITS.end())
-        .await
-        .context("failed to request baseline core voltage")?;
-
     let peripherals = BoardPeripherals {
         reset_line: Box::new(reset_line),
-        regulator: hash_consumer,
+        regulator: regulator.consumer("hash thread"),
+        power_ceiling: peripherals::unlimited_power(),
+        run_signal: watch::channel(bm13xx::peripherals::RunSignal::Run).1,
     };
 
-    // One chip, so the chain's nameplate rate is the chip's.
     let chip = chip_config::bm1370();
     let sys_thread = board.cursor().child("threads").child("0");
     let thread_attrs = ThreadAttributes::attach(&sys_thread);
-    thread_attrs
-        .write()
-        .set(&thread_attrs.hashrate, chip.nameplate);
 
     let thread = BM13xxThread::new(
         thread_name,

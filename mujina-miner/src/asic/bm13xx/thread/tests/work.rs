@@ -67,7 +67,9 @@ async fn update_version_mask_writes_register_only_on_change() {
     let flags = PeripheralFlags::default();
     let peripherals = BoardPeripherals {
         reset_line: Box::new(MockResetLine(flags.clone())),
-        regulator: mock_regulator(flags.clone()),
+        regulator: flags.regulator.consumer("thread"),
+        power_ceiling: flags.power_ceiling.subscribe(),
+        run_signal: flags.run_signal.subscribe(),
     };
     let sys = Tree::new(Arc::new(Unconfigured)).root();
     let (event_tx, _event_rx) = mpsc::channel(4);
@@ -235,7 +237,9 @@ async fn ticket_mask_clamps_to_easier_share_target_and_updates_only_on_change() 
     let flags = PeripheralFlags::default();
     let peripherals = BoardPeripherals {
         reset_line: Box::new(MockResetLine(flags.clone())),
-        regulator: mock_regulator(flags.clone()),
+        regulator: flags.regulator.consumer("thread"),
+        power_ceiling: flags.power_ceiling.subscribe(),
+        run_signal: flags.run_signal.subscribe(),
     };
     let sys = Tree::new(Arc::new(Unconfigured)).root();
     let (event_tx, _event_rx) = mpsc::channel(4);
@@ -353,7 +357,9 @@ async fn roll_ntime_preserves_state_on_conversion_and_send_failure() {
     // Case 2: sink send failure on a valid task.
     let peripherals = BoardPeripherals {
         reset_line: Box::new(MockResetLine(flags.clone())),
-        regulator: mock_regulator(flags.clone()),
+        regulator: flags.regulator.consumer("thread"),
+        power_ceiling: flags.power_ceiling.subscribe(),
+        run_signal: flags.run_signal.subscribe(),
     };
     let sys = Tree::new(Arc::new(Unconfigured)).root();
     let (event_tx, _event_rx) = mpsc::channel(4);
@@ -383,13 +389,12 @@ async fn roll_ntime_preserves_state_on_conversion_and_send_failure() {
 
     // Case 3: assign_task send_job failure does not orphan the
     // failed task.
-    failing_actor.chain_initialized = true;
+    failing_actor.lifecycle = super::super::bring_up::Lifecycle::Running;
     failing_actor.work.current_task = None;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(());
     let (_reg_tx, mut reg_rx) = mpsc::channel(1);
-    let _ = failing_actor
-        .assign_task(test_task(), tx, true, &mut shutdown_rx, &mut reg_rx)
+    failing_actor
+        .assign_task(test_task(), tx, true, &mut reg_rx)
         .await;
     assert!(rx.await.unwrap().is_err());
     assert!(failing_actor.work.current_task.is_none());

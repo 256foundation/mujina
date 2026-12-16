@@ -1,17 +1,36 @@
-//! Chain bring-up for a BM13xx hash thread.
+//! Chain bring-up state machine for a BM13xx hash thread.
+//!
+//! Bring-up runs in three stages, with the actor loop's normal
+//! operating-point ramp in the middle:
+//!
+//! 1. [`Actor::start_bring_up`] powers the core rail, releases chip
+//!    reset, enumerates chips against the declared topology, assigns
+//!    chip addresses, and writes initial registers. It then sets the
+//!    lifecycle to [`Lifecycle::RampingForVerify`] and starts the
+//!    mover toward the target frequency.
+//! 2. While in [`Lifecycle::RampingForVerify`], the actor loop steps
+//!    the mover on its ramp ticker. Commands, power ceiling changes,
+//!    client settings, stop and shutdown signals, regulator events,
+//!    and chip responses continue to run normally.
+//! 3. Once the ramp settles, [`Actor::finish_bring_up`] writes the
+//!    final configuration and verifies each chip by register
+//!    readback. It then sets the lifecycle to [`Lifecycle::Running`]
+//!    and sends any waiting task.
 
 use anyhow::{Context as _, Result, bail};
 use futures::SinkExt;
 use tokio::sync::mpsc;
 use tokio::time::{self, Duration};
 
-use super::{Actor, generate_frequency_ramp_steps};
+use super::mover::{Answer, Motion};
+use super::{Actor, ThreadFault};
 use crate::{
     asic::bm13xx::{
         command::{
             ChainInactive, ChipCommandSink, Destination, RegisterCommand, SetChipAddress,
             SinkError, WriteRegister,
         },
+        peripherals::RunSignal,
         register::{
             AdcCtrl1, CoreCommand, CoreRegister, IoDriverStrength, MidstateConfig, PllDivider,
             Register, RegisterAddress, TicketMask,
@@ -19,45 +38,145 @@ use crate::{
         register_client::RegisterClient,
         response::RegisterResponse,
     },
+    job_source::GeneralPurposeBits,
+    regulator,
     tracing::prelude::*,
+    types::Frequency,
 };
+
+/// Lifecycle state of the chip chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lifecycle {
+    /// Chips stay in reset and the core rail is disabled for this
+    /// thread.
+    Off,
+
+    /// Pre-ramp initialization finished and the mover is ramping the
+    /// clock before configuration readback and first job dispatch.
+    RampingForVerify,
+
+    /// Bring-up passed verification and the chain is hashing work.
+    Running,
+}
 
 impl<W> Actor<W>
 where
     W: ChipCommandSink + Unpin,
     SinkError<W>: std::error::Error + Send + Sync + 'static,
 {
-    pub(super) async fn ensure_chain_initialized(
+    /// Starts bring-up when the chain is off and has a target
+    /// frequency.
+    ///
+    /// A failed bring-up raises the thread's fault.
+    pub(super) async fn start_bring_up_if_wanted(
         &mut self,
         register_responses: &mut mpsc::Receiver<RegisterResponse>,
-    ) -> Result<()> {
-        if self.chain_initialized {
-            return Ok(());
+    ) {
+        if self.lifecycle != Lifecycle::Off {
+            return;
         }
-
-        trace!("Initializing chain on first assignment.");
-        self.initialize_chain(register_responses).await?;
-        self.chain_initialized = true;
-        Ok(())
+        let Some(target) = self.target_frequency() else {
+            let cause = if self.run_signal == RunSignal::Stop {
+                "the board has the thread stopped"
+            } else if self.fault.get().is_some() {
+                "the thread's fault is set"
+            } else {
+                "the power fraction is zero"
+            };
+            debug!(cause, "Leaving the chain off");
+            return;
+        };
+        trace!("Starting chain bring-up");
+        if let Err(e) = self.start_bring_up(target, register_responses).await {
+            self.handle_failed_start(e).await;
+        }
     }
 
-    /// Initializes the chip chain for mining.
+    /// Turns the chain off and raises the thread's fault after a
+    /// failed bring-up.
     ///
-    /// Powers the core rail, releases the chips from reset,
-    /// enumerates them against the declared topology, assigns
-    /// addresses, configures all registers, and ramps the frequency
-    /// to target.
-    async fn initialize_chain(
+    /// A failed bring-up may leave the core rail enabled and the chips
+    /// out of reset, so this turns the chain off unconditionally. The
+    /// fault stays set until a client clears it, which keeps the
+    /// target frequency unset so the thread does not retry by itself.
+    pub(super) async fn handle_failed_start(&mut self, error: anyhow::Error) {
+        error!(
+            error = %format!("{error:#}"),
+            "Chain initialization failed; raising the fault and turning the chain off"
+        );
+        self.turn_chain_off().await;
+        self.sys
+            .write()
+            .raise(&self.fault, ThreadFault::StartFailed);
+    }
+
+    /// Runs the pre-ramp phase of chain bring-up and hands off the
+    /// frequency ramp to the actor loop.
+    ///
+    /// Powers the core rail, releases the chips from reset, enumerates
+    /// them against the declared topology, assigns addresses, and
+    /// writes initial registers. Sets the lifecycle to
+    /// [`Lifecycle::RampingForVerify`] and starts the mover toward
+    /// `target`.
+    ///
+    /// A regulator that is not ready or refuses the voltage needed at
+    /// the reset frequency is not an error. In either case, this
+    /// returns `Ok` with the chain still [`Lifecycle::Off`] and the
+    /// mover [`Motion::StoppedShort`].
+    pub(super) async fn start_bring_up(
         &mut self,
+        target: Frequency,
         register_responses: &mut mpsc::Receiver<RegisterResponse>,
     ) -> Result<()> {
-        // Power the core rail before releasing reset
+        // Power the core rail at the reset-frequency voltage before
+        // releasing reset.
+        let reset = *self.config.freq_range.start();
+        let refused_before = self.mover.motion.is_short();
+        self.mover.motion = Motion::AtRest;
+        let answer = match self.wanted_voltage(reset) {
+            // The rail is off, so the request does not step.
+            Some(need) => self.ask_for_voltage(need, reset).await?,
+            None => Answer::Granted,
+        };
+        match answer {
+            Answer::Granted => {}
+            Answer::Refused => {
+                self.mover.motion = Motion::StoppedShort;
+                if refused_before {
+                    debug!("Core rail still refused; the chain stays off");
+                } else {
+                    info!(
+                        rail = %self.mover.rail_voltage,
+                        "The regulator refused the voltage for the reset clock; \
+                         leaving the chain off"
+                    );
+                }
+                return Ok(());
+            }
+            Answer::NotReady => {
+                self.mover.motion = Motion::StoppedShort;
+                if refused_before {
+                    debug!("Regulator still not ready; the chain stays off");
+                } else {
+                    info!("The regulator is not ready; leaving the chain off");
+                }
+                return Ok(());
+            }
+        }
         debug!("Enabling core voltage");
-        self.peripherals
-            .regulator
-            .enable()
-            .await
-            .context("failed to enable core voltage")?;
+        match self.peripherals.regulator.enable().await {
+            Err(regulator::Error::Driver(regulator::DriverError::NotReady)) => {
+                self.mover.motion = Motion::StoppedShort;
+                if refused_before {
+                    debug!("Regulator still not ready; the chain stays off");
+                } else {
+                    info!("The regulator is not ready; leaving the chain off");
+                }
+                return Ok(());
+            }
+            enabled => enabled.context("failed to enable core voltage")?,
+        }
+        self.turn_off_failed = false;
         time::sleep(Duration::from_millis(500)).await;
 
         debug!("Releasing chip reset");
@@ -66,6 +185,9 @@ where
             .release()
             .await
             .context("failed to release chip reset")?;
+        self.mover.current_freq = Some(reset);
+        self.mover.pll_written = false;
+        self.mover.programmed_deadline = None;
 
         time::sleep(Duration::from_millis(200)).await;
 
@@ -97,6 +219,21 @@ where
                 replies.len(),
                 self.chain.chip_count()
             );
+        }
+        for (index, reply) in replies.iter().enumerate() {
+            let Register::ChipId(chip_id) = reply.register else {
+                bail!(
+                    "chip {index} enumeration returned unexpected register {:?}",
+                    reply.register
+                );
+            };
+            if !self.config.verify_model(chip_id.model) {
+                bail!(
+                    "chip {index} reported model {:?}, expected {:?}",
+                    chip_id.model,
+                    self.config.model
+                );
+            }
         }
         debug!(chips = replies.len(), "Chip enumeration complete");
 
@@ -160,8 +297,10 @@ where
             }))
             .await?;
 
-        // Ticket mask
-        let ticket_mask = TicketMask::new(self.work.base_asic_difficulty);
+        // Reset the ticket mask to the chip model's base difficulty.
+        // send_job lowers it when a task's share target is easier.
+        self.work.asic_difficulty = self.work.base_asic_difficulty;
+        let ticket_mask = TicketMask::new(self.work.asic_difficulty);
 
         self.chip_commands
             .send(RegisterCommand::WriteRegister(WriteRegister {
@@ -243,62 +382,55 @@ where
             }))
             .await?;
 
-        // Frequency ramping from the reset frequency to the
-        // configured target
-        let ramp = *self.config.freq_range.start()..=self.config.default_freq;
-        debug!(
-            "Ramping frequency from {} MHz to {} MHz",
-            ramp.start().mhz(),
-            ramp.end().mhz()
-        );
-        let frequency_steps =
-            generate_frequency_ramp_steps(&self.config, ramp, self.config.ramp_step);
+        // Hand off the frequency ramp to the actor loop so commands,
+        // ceiling changes, settings, and chip responses keep flowing.
+        self.lifecycle = Lifecycle::RampingForVerify;
+        self.mover.seek(target);
+        Ok(())
+    }
 
-        for (i, pll_config) in frequency_steps.iter().enumerate() {
-            self.chip_commands
-                .send(RegisterCommand::WriteRegister(WriteRegister {
-                    destination: Destination::Broadcast,
-                    register: Register::PllDivider(*pll_config),
-                }))
-                .await
-                .context("PLL ramp failed")?;
+    /// Completes chain bring-up after the frequency ramp settles.
+    ///
+    /// Writes the final configuration, verifies each chip by register
+    /// readback, transitions to [`Lifecycle::Running`], and sends any
+    /// waiting task.
+    pub(super) async fn finish_bring_up(
+        &mut self,
+        register_responses: &mut mpsc::Receiver<RegisterResponse>,
+    ) -> Result<()> {
+        // A refused voltage request may have stopped the ramp short of
+        // the target, so verify against the clock the chips reached.
+        let reached = self
+            .mover
+            .current_freq
+            .context("the chain has no clock after its ramp")?;
 
-            time::sleep(Duration::from_millis(100)).await;
-
-            if i % 10 == 0 || i == frequency_steps.len() - 1 {
-                trace!("Frequency ramp step {}/{}", i + 1, frequency_steps.len());
-            }
-        }
-
-        debug!("Frequency ramping complete");
-
-        let target_pll = self
-            .config
-            .calculate_pll(self.config.default_freq)
-            .context("no PLL solution for the target frequency")?;
-        let deadline = self
-            .config
-            .hash_counting_number(target_pll, self.chain.chip_count());
-
-        self.chip_commands
-            .send(RegisterCommand::WriteRegister(WriteRegister {
-                destination: Destination::Broadcast,
-                register: Register::HashCountingNumber(deadline),
-            }))
-            .await?;
         self.chip_commands
             .send(RegisterCommand::WriteRegister(WriteRegister {
                 destination: Destination::Broadcast,
                 register: Register::MidstateConfig(MidstateConfig::full_rolling()),
             }))
             .await?;
+        self.work.version_mask = GeneralPurposeBits::full();
 
         time::sleep(Duration::from_millis(150)).await;
 
-        // Verify bring-up by reading configuration back from every
-        // chip at its assigned address; a directed read answered at
-        // that address also proves the chip took it.
+        // Count any unsolicited core register reports queued during
+        // the final ramp step before RegisterClient drains stale
+        // traffic.
+        while let Ok(response) = register_responses.try_recv() {
+            self.take_register_response(response);
+        }
+
+        // Verify bring-up by reading configuration back from each chip
+        // at its assigned address. A directed read answered at that
+        // address also proves the chip adopted it.
         debug!("Verifying chain configuration");
+        let ticket_mask = TicketMask::new(self.work.asic_difficulty);
+        let reached_pll = self
+            .config
+            .calculate_pll(reached)
+            .context("no PLL solution for the frequency reached")?;
         // Each register reads back as written, except PLL_DIVIDER
         // bit 31 (LOCKED), which a healthy chip sets after the ramp.
         let expected = [
@@ -306,7 +438,7 @@ where
             Register::TicketMask(ticket_mask),
             Register::PllDivider(PllDivider {
                 locked: true,
-                ..target_pll
+                ..reached_pll
             }),
         ];
         let addresses: Vec<u8> = self.chain.chips().map(|(_, chip)| chip.address).collect();
@@ -327,6 +459,18 @@ where
         }
         debug!("Chain configuration verified");
 
+        self.lifecycle = Lifecycle::Running;
+
+        if let Some(task) = self.work.current_task.clone() {
+            match self.send_job(&task).await {
+                Ok(()) => self.set_active(true),
+                Err(e) => {
+                    error!(error = %e, "Failed to send the waiting job");
+                    self.work.current_task = None;
+                    self.set_active(false);
+                }
+            }
+        }
         Ok(())
     }
 }
