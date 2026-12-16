@@ -5,12 +5,39 @@ use serde_json::{Map, Value};
 use super::path::Path;
 use super::tree::AttributeMap;
 
+/// Splits a JSON document into the path and value of each scalar.
+///
+/// This is the inverse of [`render_json`], converting a client
+/// document into individual attribute writes. A JSON object
+/// represents a branch and any other JSON value represents a leaf,
+/// because attributes never store JSON objects. An empty JSON object
+/// is a branch with no children and produces no writes.
+pub fn leaves(document: &Value, prefix: &Path) -> Vec<(Path, Value)> {
+    let mut found = Vec::new();
+    split(document, prefix, &mut found);
+    found
+}
+
+/// Collects each scalar in a document with the path its keys spell.
+fn split(value: &Value, path: &Path, found: &mut Vec<(Path, Value)>) {
+    match value {
+        Value::Object(members) => {
+            for (name, value) in members {
+                split(value, &path.child(name), found);
+            }
+        }
+        value => found.push((path.clone(), value.clone())),
+    }
+}
+
 /// Renders attributes at or under a prefix as one JSON document.
 ///
 /// Returns `None` when no attribute exists at the path, keeping a
-/// missing node distinct from an attribute holding null. A prefix that
-/// names an attribute itself renders that value alone. This call works
-/// for one value, one board, or the whole miner.
+/// missing node distinct from an attribute storing null. A prefix
+/// matching an attribute itself renders that value alone. This call
+/// works for one value, one board, or the whole miner. A collection's
+/// marker renders as an empty object, and the members after it in the
+/// map fill it.
 ///
 /// Attributes under a prefix occupy a contiguous range in the map, so
 /// this walks that range once, opening an object for each segment
@@ -40,6 +67,27 @@ pub(super) fn render_json(attributes: &AttributeMap, prefix: &Path) -> Option<Va
     }
 
     document
+}
+
+/// Returns the layer each setting at or under a prefix came from.
+///
+/// The document is a sidecar to the one [`render_json`] returns,
+/// keyed by full path rather than nested, because it is read
+/// alongside the values rather than in place of them. A reported
+/// value has no origin, so it does not appear.
+pub(super) fn render_origins(attributes: &AttributeMap, prefix: &Path) -> Value {
+    let mut origins = Map::new();
+
+    for (path, attribute) in attributes.range(prefix..) {
+        if !path.starts_with(prefix) {
+            break;
+        }
+        if let Some(origin) = attribute.origin() {
+            origins.insert(path.to_string(), origin.as_str().into());
+        }
+    }
+
+    Value::Object(origins)
 }
 
 /// Nests a value under a name, creating objects as needed.

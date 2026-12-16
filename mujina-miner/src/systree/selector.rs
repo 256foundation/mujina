@@ -72,6 +72,23 @@ impl Selector {
             })
     }
 
+    /// Returns the branch on the way to a path that this selector
+    /// matches, if it matches one.
+    ///
+    /// A branch is an opening of the path shorter than the path
+    /// itself, so a selector that matches the path matches no
+    /// branch of it.
+    pub fn branch_of(&self, path: &Path) -> Option<Path> {
+        let names = path.segments();
+        if names.len() <= self.segments.len() {
+            return None;
+        }
+        let opening = names[..self.segments.len()]
+            .iter()
+            .fold(Path::root(), |branch, name| branch.child(name));
+        self.matches(&opening).then_some(opening)
+    }
+
     /// Reports whether this selector is more specific than another.
     ///
     /// Compare segment by segment and let the leftmost difference
