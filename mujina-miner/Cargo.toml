@@ -45,7 +45,7 @@ rustix = { workspace = true }
 slotmap = { workspace = true }
 num-traits = { workspace = true }
 ruint = "1.17.0"
-stratum-local = { version = "0.4", features = ["tokio", "miner"] }
+stratum-local = { version = "0.5", features = ["tokio", "miner"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = { workspace = true }

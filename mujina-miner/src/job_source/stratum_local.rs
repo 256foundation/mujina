@@ -1371,7 +1371,7 @@ mod tests {
         let payouts = single_payout("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
 
         let mut bad_reward = sample_mining_job(&prev, &vouts, &[]);
-        bad_reward.total_sats += 1;
+        bad_reward.unallocated_sats += 1;
         assert!(prepare_cached_job(&bad_reward, &[1, 2, 3, 4], &payouts, b"/m/").is_err());
 
         let mut tight_weight = sample_mining_job(&prev, &vouts, &[]);
