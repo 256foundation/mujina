@@ -59,6 +59,19 @@ pub struct ThreadAttributes {
     /// topology. A CPU thread counts each hash directly, so its rate
     /// is exact once it has run.
     pub hashrate: Report<HashRate>,
+
+    /// Active share of full power (`0.0..=1.0`).
+    ///
+    /// Reflects the requested power fraction, capped by the board's
+    /// ceiling. A chip-chain thread also reports less while the
+    /// regulator refuses the voltage needed for a higher clock.
+    pub power_fraction: Report<f32>,
+
+    /// Maximum power fraction the board allows (`0.0..=1.0`).
+    ///
+    /// Values below `1.0` indicate thermal throttling near the chips'
+    /// temperature limit.
+    pub power_ceiling: Report<f32>,
 }
 
 impl ThreadAttributes {
@@ -67,6 +80,8 @@ impl ThreadAttributes {
         Self {
             status: sys.report("status", MemberStatus::Present),
             hashrate: sys.report("hashes", HashRate::default()),
+            power_fraction: sys.report("power_fraction", 1.0),
+            power_ceiling: sys.report("power_ceiling_fraction", 1.0),
             sys: sys.clone(),
         }
     }
@@ -199,6 +214,15 @@ pub trait HashThread: Send {
     /// Returns the current task if thread was working (None if already idle).
     /// Thread enters low-power mode, stops hashing.
     async fn go_idle(&mut self) -> Result<Option<HashTask>>;
+
+    /// Sets the scheduler's requested share of full power (`0.0--1.0`),
+    /// where `0.0` turns the thread off.
+    ///
+    /// A client setting on the thread takes precedence while set.
+    /// Backends without power control ignore this call.
+    async fn set_power_fraction(&mut self, _fraction: f32) -> Result<()> {
+        Ok(())
+    }
 
     /// Take ownership of the event receiver for this thread
     ///
