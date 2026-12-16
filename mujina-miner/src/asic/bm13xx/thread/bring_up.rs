@@ -127,6 +127,12 @@ where
         self.chain
             .assign_addresses()
             .context("chip address assignment failed")?;
+        {
+            let mut published = self.sys.write();
+            for (id, chip) in self.chain.chips() {
+                published.set(&self.work.chips[id.index()].attrs.address, chip.address);
+            }
+        }
         for (_, chip) in self.chain.chips() {
             self.chip_commands
                 .send(RegisterCommand::SetChipAddress(SetChipAddress {
@@ -155,7 +161,7 @@ where
             .await?;
 
         // Ticket mask
-        let ticket_mask = TicketMask::new(self.asic_difficulty);
+        let ticket_mask = TicketMask::new(self.work.base_asic_difficulty);
 
         self.chip_commands
             .send(RegisterCommand::WriteRegister(WriteRegister {
