@@ -1086,6 +1086,22 @@ impl UnderAClient {
         );
     }
 
+    /// Returns the selector of the thread's voltage offset.
+    pub(super) fn offset() -> Selector {
+        "/boards/mock/threads/0/chip_voltage_offset_v"
+            .parse()
+            .expect("a valid selector")
+    }
+
+    /// Writes the thread's voltage offset, as a client's PUT
+    /// does.
+    pub(super) fn set_offset(&self, offset: Voltage) {
+        let write = (Self::offset(), offset.to_json());
+        self.configuration
+            .store(&self.tree, vec![write])
+            .expect("an offset the thread takes");
+    }
+
     /// Returns the thread's place in the tree.
     pub(super) fn thread_sys(&self) -> Cursor {
         let board = self.tree.root().child("boards").child("mock");

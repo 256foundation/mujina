@@ -40,7 +40,7 @@ use crate::{
     regulator,
     systree::{AttributeValue, Cursor, Fault, MemberStatus, Setting, within},
     tracing::prelude::*,
-    types::{Frequency, HashRate},
+    types::{Frequency, HashRate, Voltage},
 };
 use bring_up::Lifecycle;
 use mover::{Motion, Move, Mover, Progress, RAMP_STEP_INTERVAL};
@@ -292,6 +292,17 @@ struct Actor<W> {
     /// When unset, the scheduler's allocation applies.
     target_power_fraction: Setting<Option<f32>>,
 
+    /// Per-chip offset added to the voltage curve, in volts.
+    ///
+    /// Negative values lower the voltage. Clients use this setting to
+    /// request less or more voltage at a given clock than the default
+    /// curve gives.
+    ///
+    /// The name omits a `target_` prefix because the thread only shifts
+    /// its curve rather than driving a measured value toward the
+    /// setting.
+    chip_voltage_offset: Setting<Voltage>,
+
     /// Share of full power allocated by the scheduler.
     scheduled_fraction: f32,
 
@@ -363,6 +374,11 @@ where
         let power_ceiling = clamp_non_negative(*power_ceiling_rx.borrow());
         let sys = thread_attrs.cursor().clone();
         let work = WorkState::new(&config, chain.chip_count(), &sys);
+        let chip_voltage_offset = sys.setting_checked(
+            "chip_voltage_offset",
+            Voltage::default(),
+            offset_check(&peripherals.regulator, chain.domain_count()),
+        );
 
         let mut actor = Self {
             config,
@@ -378,6 +394,7 @@ where
                 None,
                 within(0.0..=1.0),
             ),
+            chip_voltage_offset,
             scheduled_fraction: 1.0,
             power_ceiling,
             power_ceiling_rx,
@@ -405,10 +422,15 @@ where
         actor
     }
 
-    /// Returns the chip model's voltage curve, or `None` for a model
-    /// without a measured curve.
+    /// Returns the chip model's voltage curve shifted by the client's
+    /// offset, or `None` for a model without a measured curve.
+    ///
+    /// Both the voltage requests and the power model use this shifted
+    /// curve. Computing it from the setting on each call applies a new
+    /// offset immediately.
     fn curve(&self) -> Option<VoltageCurve> {
-        self.config.core_voltage
+        let offset = self.chip_voltage_offset.get();
+        self.config.core_voltage.map(|curve| curve.shifted(offset))
     }
 
     /// Returns the chip model's configuration with the shifted voltage
@@ -465,6 +487,8 @@ where
         client_fraction.borrow_and_update();
         let mut board_ceiling = self.power_ceiling_rx.clone();
         self.power_ceiling = clamp_non_negative(*board_ceiling.borrow_and_update());
+        let mut voltage_offset = self.chip_voltage_offset.subscribe();
+        voltage_offset.borrow_and_update();
         let mut fault = self.fault.subscribe();
         let mut board_signal = self.peripherals.run_signal.clone();
         self.declare_if_changed().await;
@@ -533,6 +557,13 @@ where
                         Ok(()) = board_ceiling.changed() => {
                             self.power_ceiling = clamp_non_negative(*board_ceiling.borrow_and_update());
                             info!(ceiling = self.power_ceiling, "Board changed the power ceiling");
+                            self.apply_power_fraction(&mut register_responses).await;
+                        }
+
+                        // A client's offset of the voltage curve
+                        Ok(()) = voltage_offset.changed() => {
+                            let offset = *voltage_offset.borrow_and_update();
+                            info!(%offset, "Client changed the voltage offset");
                             self.apply_power_fraction(&mut register_responses).await;
                         }
 
@@ -1128,6 +1159,30 @@ impl AttributeValue for ThreadFault {
             Self::StartFailed => "start_failed",
         }
         .into()
+    }
+}
+
+/// Returns the validator for a thread's `chip_voltage_offset` setting.
+///
+/// Rejects offsets larger in magnitude than the board's per-chip
+/// voltage span to catch values entered in millivolts. Hardware
+/// voltage protection stays with the regulator, which raises requests
+/// below its minimum and refuses requests above its maximum.
+fn offset_check(
+    regulator: &regulator::Consumer,
+    domains: usize,
+) -> impl Fn(&Voltage) -> Result<(), String> + use<> {
+    let (lowest, highest) = regulator.constraints().voltage.clone().into_inner();
+    let span = Voltage::from_uv((highest.uv() - lowest.uv()) / domains.max(1) as i64);
+    move |offset| {
+        if offset.uv().abs() > span.uv() {
+            Err(format!(
+                "{offset} is further from zero than the {span} between the board's voltage \
+                 limits for one chip"
+            ))
+        } else {
+            Ok(())
+        }
     }
 }
 
