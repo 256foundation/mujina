@@ -123,6 +123,14 @@ pub struct Tps546Config {
     // Pin configuration
     /// Pin detect override value
     pub pin_detect_override: u16,
+    /// Whether the output requires the control pin (EN/UVLO) asserted.
+    ///
+    /// When true, the chip requires both the OPERATION command and the
+    /// control pin. A board that drives the pin sets this so the output
+    /// turns off when the driver loses power. A board that does not
+    /// drive the pin must leave this false, or the pin level decides
+    /// whether the output can turn on.
+    pub obey_control_pin: bool,
 
     /// Tuning computed for the board's power stage, or `None` to run
     /// on what the chip loads from its pin straps and NVM.
@@ -208,12 +216,15 @@ impl<I2C: I2c> Tps546<I2C> {
         debug!("Power output turned off");
 
         // Configure ON_OFF_CONFIG immediately after turning off.
-        // OPERATION command only: setting CP would also key output state
-        // to the CONTROL pin, where noise can glitch the regulator off.
-        let on_off_config = pmbus::OnOffConfig::DELAY
+        // The OPERATION command always counts. The control pin
+        // counts too when the board asks for it.
+        let mut on_off_config = pmbus::OnOffConfig::DELAY
             | pmbus::OnOffConfig::POLARITY
             | pmbus::OnOffConfig::CMD
             | pmbus::OnOffConfig::PU;
+        if self.config.obey_control_pin {
+            on_off_config |= pmbus::OnOffConfig::CP;
+        }
         self.write_byte(PmbusCommand::OnOffConfig, on_off_config.bits())
             .await?;
         let mut config_desc = Vec::new();
@@ -1585,6 +1596,7 @@ mod tests {
             toff_delay: 0,
             toff_fall: 0,
             pin_detect_override: 0xFFFF,
+            obey_control_pin: false,
             power_stage: None,
         }
     }
@@ -1748,6 +1760,31 @@ mod tests {
         // Rates the chip does not offer go to the nearest end.
         assert_eq!(transition_rate_word(0.0), 0xE001);
         assert_eq!(transition_rate_word(64.0), 0xE0FF);
+    }
+
+    #[tokio::test]
+    async fn the_control_pin_is_ignored_unless_the_board_asks() {
+        let mut tps = Tps546::new(init_table(), config());
+        tps.init().await.expect("init against the mock");
+
+        let written = tps.i2c.writes_of(PmbusCommand::OnOffConfig);
+        let flags = pmbus::OnOffConfig::from_bits_truncate(written[0][1]);
+        assert!(!flags.contains(pmbus::OnOffConfig::CP));
+        assert!(flags.contains(pmbus::OnOffConfig::CMD));
+    }
+
+    #[tokio::test]
+    async fn a_board_can_make_the_output_obey_the_control_pin() {
+        let config = Tps546Config {
+            obey_control_pin: true,
+            ..config()
+        };
+        let mut tps = Tps546::new(init_table(), config);
+        tps.init().await.expect("init against the mock");
+
+        let written = tps.i2c.writes_of(PmbusCommand::OnOffConfig);
+        let flags = pmbus::OnOffConfig::from_bits_truncate(written[0][1]);
+        assert!(flags.contains(pmbus::OnOffConfig::CP | pmbus::OnOffConfig::CMD));
     }
 
     /// STATUS_WORD with only PGOOD and OFF set, as the chip reports
