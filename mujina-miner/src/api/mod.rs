@@ -5,8 +5,12 @@
 //! require authentication for local access.
 
 pub mod commands;
+mod error;
 mod server;
 mod systree;
 mod v0;
+
+#[cfg(test)]
+mod tests;
 
 pub use server::{ApiConfig, serve};

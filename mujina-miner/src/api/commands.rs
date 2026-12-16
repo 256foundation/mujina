@@ -14,15 +14,3 @@ pub enum SchedulerCommand {
     /// Resume job distribution after a pause.
     ResumeMining { reply: oneshot::Sender<Result<()>> },
 }
-
-/// Commands from the API to board management.
-pub enum BoardCommand {
-    /// Set a fan's target duty cycle on a specific board.
-    SetFanTarget {
-        board: String,
-        fan: String,
-        /// Target duty cycle (0--100), or None for automatic control.
-        percent: Option<u8>,
-        reply: oneshot::Sender<Result<()>>,
-    },
-}
