@@ -93,6 +93,7 @@ define_pmbus_commands! {
     VoutMax = 0x24, "VOUT_MAX", "maximum output voltage",
     VoutMarginHigh = 0x25, "VOUT_MARGIN_HIGH", "margin high voltage",
     VoutMarginLow = 0x26, "VOUT_MARGIN_LOW", "margin low voltage",
+    VoutTransitionRate = 0x27, "VOUT_TRANSITION_RATE", "output voltage slew rate",
     VoutScaleLoop = 0x29, "VOUT_SCALE_LOOP", "scale loop compensation",
     VoutMin = 0x2B, "VOUT_MIN", "minimum output voltage",
     FrequencySwitch = 0x33, "FREQUENCY_SWITCH", "switching frequency",
