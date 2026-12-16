@@ -3,25 +3,45 @@
 //! Version 0 signals an unstable API -- breaking changes are expected
 //! until the miner reaches 1.0.
 
+use std::time::Duration;
+
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
     routing,
 };
-use std::time::Duration;
-
 use tokio::sync::oneshot;
+use utoipa::OpenApi;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::commands::SchedulerCommand;
+use super::error::{ApiError, ErrorBody};
 use super::server::SharedState;
 use super::systree;
 use crate::api_client::types::{MinerPatchRequest, MinerTelemetry, SourceTelemetry};
 
+/// OpenAPI entries for the generic systree routes.
+///
+/// Axum routes the systree via a catch-all `/{*path}` pattern while
+/// OpenAPI represents the same parameter as `/{path}`, so the schema
+/// is declared here and merged into the router.
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        systree::read_root,
+        systree::amend_root,
+        systree::read,
+        systree::replace,
+        systree::amend,
+        systree::forget,
+    ),
+    components(schemas(ErrorBody))
+)]
+struct SystreeApiDoc;
+
 /// Build the v0 API routes with OpenAPI metadata.
 pub fn routes() -> OpenApiRouter<SharedState> {
-    OpenApiRouter::new()
+    OpenApiRouter::with_openapi(SystreeApiDoc::openapi())
         .routes(routes!(health))
         .routes(routes!(get_miner, patch_miner))
         .routes(routes!(get_sources))
@@ -80,13 +100,13 @@ async fn get_miner(State(state): State<SharedState>) -> Json<MinerTelemetry> {
     request_body = MinerPatchRequest,
     responses(
         (status = OK, description = "Updated miner telemetry", body = MinerTelemetry),
-        (status = INTERNAL_SERVER_ERROR, description = "Command channel error"),
+        (status = INTERNAL_SERVER_ERROR, description = "Command channel error", body = ErrorBody),
     ),
 )]
 async fn patch_miner(
     State(state): State<SharedState>,
     Json(req): Json<MinerPatchRequest>,
-) -> Result<Json<MinerTelemetry>, StatusCode> {
+) -> Result<Json<MinerTelemetry>, ApiError> {
     if let Some(paused) = req.paused {
         let (tx, rx) = oneshot::channel();
         let cmd = if paused {
@@ -98,10 +118,10 @@ async fn patch_miner(
             .scheduler_cmd_tx
             .send(cmd)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| ApiError::internal("scheduler command channel closed"))?;
         // Result layers: timeout / channel-closed / command-error.
         let Ok(Ok(Ok(()))) = tokio::time::timeout(Duration::from_secs(5), rx).await else {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(ApiError::internal("scheduler command failed"));
         };
     }
 
@@ -131,13 +151,13 @@ async fn get_sources(State(state): State<SharedState>) -> Json<Vec<SourceTelemet
     ),
     responses(
         (status = OK, description = "Source details", body = SourceTelemetry),
-        (status = NOT_FOUND, description = "Source not found"),
+        (status = NOT_FOUND, description = "Source not found", body = ErrorBody),
     ),
 )]
 async fn get_source(
     State(state): State<SharedState>,
     Path(name): Path<String>,
-) -> Result<Json<SourceTelemetry>, StatusCode> {
+) -> Result<Json<SourceTelemetry>, ApiError> {
     state
         .miner_telemetry_rx
         .borrow()
@@ -146,5 +166,5 @@ async fn get_source(
         .find(|s| s.name == name)
         .cloned()
         .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or_else(|| ApiError::not_found(format!("no source named {name}")))
 }
