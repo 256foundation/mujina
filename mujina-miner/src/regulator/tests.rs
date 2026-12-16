@@ -489,6 +489,16 @@ fn a_ramp_time_rounds_up_to_a_whole_microsecond() {
     assert_eq!(time, Duration::from_micros(1));
 }
 
+#[test]
+fn a_rate_in_millivolts_is_a_thousand_times_as_many_microvolts() {
+    // 0.251 * 1000.0 rounds slightly below 251.0 in f32.
+    let inexact = RampRate::from_mv_per_us(0.251);
+    let whole = RampRate::from_mv_per_us(1.0);
+
+    assert_eq!(inexact, RampRate::from_uv_per_us(251));
+    assert_eq!(whole, RampRate::from_uv_per_us(1000));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_write_after_a_failed_one_waits_as_for_the_longest_move() {
     let (regulator, chip) = rail();

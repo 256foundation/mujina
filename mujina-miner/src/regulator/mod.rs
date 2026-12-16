@@ -46,7 +46,14 @@
 //! The regulator has no step limit. It writes a large change of the
 //! set point in one command, and a consumer that needs small steps
 //! asks in small steps.
+//!
+//! # Readings
+//!
+//! [`RegulatorAttributes`] are the measurements a regulator reports
+//! in the tree. A [`Driver`] has no reads, so the board's monitor
+//! takes the measurements from the chip itself and publishes them.
 
+mod attributes;
 mod constraints;
 mod consumer;
 mod core;
@@ -57,6 +64,7 @@ mod event;
 #[cfg(test)]
 mod tests;
 
+pub use self::attributes::{RegulatorAttributes, RegulatorReadings};
 pub use self::constraints::{Constraints, RampRate};
 pub use self::consumer::{Consumer, ConsumerId};
 pub use self::core::Regulator;
