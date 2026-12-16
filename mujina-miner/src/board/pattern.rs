@@ -90,8 +90,11 @@ pub enum StringMatch {
 pub enum BcdVersionMatch {
     /// Match exact bcdDevice value
     Exact(u16),
-    /// Match only the major version (hardware revision).
-    /// For `0xJJMN`, this matches any device where `JJ` equals the specified value.
+    /// Matches only the major version (hardware revision) as a decimal
+    /// value in `0..=99`.
+    ///
+    /// For BCD-encoded `0xJJMN`, decodes `JJ` from BCD and compares it
+    /// to the given value. For example, `Major(10)` matches `0x1000`.
     Major(u8),
 }
 
@@ -101,9 +104,10 @@ impl BcdVersionMatch {
         match self {
             BcdVersionMatch::Exact(expected) => bcd_device == *expected,
             BcdVersionMatch::Major(major) => {
-                // Extract major version (upper byte) from 0xJJMN
-                let device_major = (bcd_device >> 8) as u8;
-                device_major == *major
+                // Decode the BCD major version in the upper byte of
+                // 0xJJMN.
+                let bcd_major = (bcd_device >> 8) as u8;
+                decode_bcd_byte(bcd_major) == Some(*major)
             }
         }
     }
@@ -115,6 +119,18 @@ impl BcdVersionMatch {
             BcdVersionMatch::Major(_) => 10,
         }
     }
+}
+
+/// Decodes a two-digit BCD byte (`0x00..=0x99`) into its decimal value.
+///
+/// Returns `None` if either nibble is greater than 9.
+fn decode_bcd_byte(bcd: u8) -> Option<u8> {
+    let high = bcd >> 4;
+    let low = bcd & 0x0F;
+    if high > 9 || low > 9 {
+        return None;
+    }
+    Some(high * 10 + low)
 }
 
 impl StringMatch {
@@ -630,6 +646,18 @@ mod tests {
         // 0x0600 = version 6.0.0 (wrong major)
         let device = make_device_with_bcd(0x1234, 0x5678, 0x0600, None, None, None);
         assert!(!pattern.matches(&device));
+
+        // Multi-digit BCD major versions (decimal 10 is 0x10xx, 21 is
+        // 0x21xx)
+        let major_10 = BcdVersionMatch::Major(10);
+        assert!(major_10.matches(0x1000));
+        assert!(major_10.matches(0x1099));
+        assert!(!major_10.matches(0x0A00)); // invalid BCD nibble
+
+        let major_21 = BcdVersionMatch::Major(21);
+        assert!(major_21.matches(0x2105));
+        assert!(!major_21.matches(0x1505)); // 0x15 is BCD 15, not 21
+        assert!(!major_21.matches(0xF105)); // invalid high BCD nibble
     }
 
     #[test]

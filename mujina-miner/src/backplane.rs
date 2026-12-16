@@ -16,11 +16,9 @@ use futures::future::BoxFuture;
 
 use crate::{
     api::BoardRegistration,
-    board::{
-        BackplaneConnector, BoardAttributes, BoardDescriptor, BoardInfo, VirtualBoardRegistry,
-    },
+    board::{BackplaneConnector, BoardDescriptor, BoardInfo, VirtualBoardRegistry},
     scheduler::ThreadRegistration,
-    systree::{Cursor, MemberStatus},
+    systree::{Claim, Cursor},
     tracing::prelude::*,
     transport::{Device, DeviceKey, TransportEvent, UsbDeviceInfo},
 };
@@ -181,7 +179,7 @@ impl Backplane {
 
         let BackplaneConnector {
             info,
-            attrs,
+            claim,
             threads,
             telemetry_rx,
             shutdown,
@@ -198,8 +196,8 @@ impl Backplane {
 
         let board = ActiveBoard {
             info,
-            attrs,
             shutdown,
+            _claim: claim,
         };
         info!(
             board = %board.info.model,
@@ -317,7 +315,6 @@ impl Backplane {
     /// removal changes nothing here.
     async fn handle_disconnected(&mut self, key: DeviceKey) -> Result<()> {
         if let Some(mut board) = self.boards.remove(&key) {
-            board.mark_absent();
             board.shutdown().await;
             info!(
                 board = %board.info.model,
@@ -331,22 +328,17 @@ impl Backplane {
 }
 
 /// Per-board state the backplane keeps for lifecycle management.
+///
+/// Dropping it, after the board's shutdown, ends the board's claim
+/// on its place in the tree. The board then leaves the tree, or
+/// stays, absent, while a configuration entry includes its key.
 struct ActiveBoard {
     info: BoardInfo,
-    attrs: BoardAttributes,
     shutdown: Option<BoxFuture<'static, ()>>,
+    _claim: Claim,
 }
 
 impl ActiveBoard {
-    /// Reports that the board is no longer there.
-    ///
-    /// The board's values stay in the tree, so a client that tuned
-    /// it still sees them and reads the status beside them.
-    fn mark_absent(&self) {
-        let mut tree = self.attrs.write();
-        tree.set(&self.attrs.status, MemberStatus::Absent);
-    }
-
     /// Returns the board's serial number for a log entry.
     fn serial(&self) -> &str {
         self.info.serial_number.as_deref().unwrap_or("unknown")
@@ -369,25 +361,39 @@ mod tests {
 
     use super::*;
     use crate::api_client::types::BoardTelemetry;
+    use crate::board::{BoardAttributes, BoardModel};
     use crate::systree::{Tree, Unconfigured};
     use crate::transport::{cpu, usb::DevicePath};
 
     /// Returns a cursor on the boards collection of a fresh tree.
     fn test_boards() -> Cursor {
-        Tree::new(Arc::new(Unconfigured)).root().child("boards")
+        Tree::new(Arc::new(Unconfigured))
+            .root()
+            .collection("boards")
     }
 
     /// A board with no threads that sets `stopped` when the
     /// backplane stops it.
     fn test_board(stopped: &Arc<AtomicBool>) -> BackplaneConnector {
+        test_board_in(&test_boards(), stopped)
+    }
+
+    /// Returns a test board in `boards` that sets `stopped` on
+    /// shutdown.
+    fn test_board_in(boards: &Cursor, stopped: &Arc<AtomicBool>) -> BackplaneConnector {
+        const MODEL: BoardModel = BoardModel {
+            name: "Test Board",
+            key: "test-board",
+        };
         let (_telemetry_tx, telemetry_rx) = watch::channel(BoardTelemetry::default());
+        let (attrs, claim) = BoardAttributes::attach(boards, MODEL, "unknown");
         BackplaneConnector {
             info: BoardInfo {
-                model: "Test Board".into(),
-                firmware_version: None,
+                model: MODEL.name.into(),
+                key: attrs.key().into(),
                 serial_number: None,
             },
-            attrs: BoardAttributes::attach(&test_boards().child("test-board"), "Test Board"),
+            claim,
             threads: Vec::new(),
             telemetry_rx,
             shutdown: Some(Box::pin({
@@ -588,5 +594,70 @@ mod tests {
 
         assert!(first.load(Ordering::SeqCst), "replaced board not stopped");
         assert!(!second.load(Ordering::SeqCst), "new board stopped");
+    }
+
+    #[tokio::test]
+    async fn a_replaced_board_leaves_its_successor_in_the_tree() {
+        let boards = test_boards();
+        let (_transport_tx, transport_rx) = mpsc::channel(1);
+        let (scheduler_tx, _scheduler_rx) = mpsc::channel(10);
+        let (board_reg_tx, _board_reg_rx) = mpsc::channel(10);
+        let mut backplane = Backplane::new(
+            vec![transport_rx],
+            scheduler_tx,
+            board_reg_tx,
+            boards.clone(),
+        );
+        let stopped = Arc::new(AtomicBool::new(false));
+        let key = DeviceKey::Usb(DevicePath::new("/sys/devices/test-board"));
+
+        backplane
+            .start_board(key.clone(), test_board_in(&boards, &stopped))
+            .await;
+        backplane
+            .start_board(key, test_board_in(&boards, &stopped))
+            .await;
+
+        assert_eq!(
+            boards
+                .child("test-board-unknown")
+                .child("status")
+                .render_json(),
+            Some(serde_json::json!("present"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unplugged_board_leaves_the_tree() {
+        let boards = test_boards();
+        let (transport_tx, transport_rx) = mpsc::channel(1);
+        let (scheduler_tx, _scheduler_rx) = mpsc::channel(10);
+        let (board_reg_tx, _board_reg_rx) = mpsc::channel(10);
+        let mut backplane = Backplane::new(
+            vec![transport_rx],
+            scheduler_tx,
+            board_reg_tx,
+            boards.clone(),
+        );
+        let stopped = Arc::new(AtomicBool::new(false));
+        let key = DeviceKey::Usb(DevicePath::new("/sys/devices/test-board"));
+        backplane
+            .start_board(key.clone(), test_board_in(&boards, &stopped))
+            .await;
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(backplane.run(shutdown.clone()));
+
+        transport_tx
+            .send(TransportEvent::Disconnected(key))
+            .await
+            .unwrap();
+
+        // The clock is paused, so this returns once the backplane
+        // has handled the event and gone idle.
+        time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(boards.render_json(), Some(serde_json::json!({})));
+
+        shutdown.cancel();
+        run.await.unwrap();
     }
 }

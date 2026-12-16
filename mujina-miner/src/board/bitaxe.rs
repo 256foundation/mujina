@@ -57,12 +57,15 @@ use crate::{
 };
 
 use super::{
-    BackplaneConnector, BoardAttributes, BoardInfo,
+    BackplaneConnector, BoardAttributes, BoardInfo, BoardModel,
     pattern::{Match, StringMatch},
 };
 
-/// The name this board reports as its model.
-const MODEL: &str = "Bitaxe Gamma";
+/// Board model reported by the Bitaxe Gamma.
+const MODEL: BoardModel = BoardModel {
+    name: "Bitaxe Gamma",
+    key: "bitaxe-gamma",
+};
 
 inventory::submit! {
     crate::board::BoardDescriptor {
@@ -74,7 +77,7 @@ inventory::submit! {
             product: Match::Specific(StringMatch::Exact("Bitaxe")),
             serial_pattern: Match::Any,
         },
-        name: MODEL,
+        name: MODEL.name,
         create_fn: |device, boards| Box::pin(create_from_usb(device, boards, Firmware::BitaxeRaw)),
     }
 }
@@ -90,7 +93,7 @@ inventory::submit! {
             product: Match::Specific(StringMatch::Exact("Bitaxe Gamma RHAP-D")),
             serial_pattern: Match::Any,
         },
-        name: MODEL,
+        name: MODEL.name,
         create_fn: |device, boards| Box::pin(create_from_usb(device, boards, Firmware::RhapD)),
     }
 }
@@ -130,7 +133,7 @@ async fn create_from_usb(
     boards: Cursor,
     firmware: Firmware,
 ) -> Result<BackplaneConnector> {
-    let device = BitaxeDevice::attach(device, firmware).await?;
+    let hardware = BitaxeDevice::attach(&device, firmware).await?;
 
     let (thread_shutdown_tx, thread_shutdown_rx) = watch::channel(());
 
@@ -140,31 +143,32 @@ async fn create_from_usb(
     };
 
     // Telemetry channel seeded with board identity
-    let board_name = format!(
-        "bitaxe-{}",
-        device.serial_number.as_deref().unwrap_or("unknown")
-    );
-    let attrs = BoardAttributes::attach(&boards.child(&board_name), MODEL);
+    let serial = device
+        .serial_number
+        .clone()
+        .unwrap_or_else(|| "unknown".into());
+    let board_name = format!("bitaxe-{serial}");
+    let (attrs, claim) = BoardAttributes::attach_usb(&boards, MODEL, &device);
 
     let initial_state = BoardTelemetry {
         name: board_name.clone(),
-        model: MODEL.into(),
+        model: MODEL.name.into(),
         serial: device.serial_number.clone(),
         ..Default::default()
     };
     let (telemetry_tx, telemetry_rx) = watch::channel(initial_state);
 
     let info = BoardInfo {
-        model: MODEL.to_string(),
-        firmware_version: Some(firmware.to_string()),
+        model: MODEL.name.to_string(),
+        key: attrs.key().to_string(),
         serial_number: device.serial_number.clone(),
     };
 
     let cancel = CancellationToken::new();
     let monitor_handle =
-        device.spawn_monitor(board_name, thread_shutdown_tx, telemetry_tx, cancel.clone());
+        hardware.spawn_monitor(board_name, thread_shutdown_tx, telemetry_tx, cancel.clone());
 
-    let voltage_regulator = Tps546Regulator::new(device.regulator.clone());
+    let voltage_regulator = Tps546Regulator::new(hardware.regulator.clone());
 
     // The hash thread takes the data port and the reset line
     let BitaxeDevice {
@@ -172,7 +176,7 @@ async fn create_from_usb(
         data_writer,
         reset_line,
         ..
-    } = device;
+    } = hardware;
 
     let peripherals = BoardPeripherals {
         reset_line: Box::new(reset_line),
@@ -197,7 +201,7 @@ async fn create_from_usb(
 
     Ok(BackplaneConnector {
         info,
-        attrs,
+        claim,
         threads,
         telemetry_rx,
         shutdown: Some(shutdown),
@@ -216,7 +220,7 @@ struct BitaxeDevice {
 
 impl BitaxeDevice {
     /// Claims the USB device and assembles the board's hardware.
-    async fn attach(device: UsbDeviceInfo, firmware: Firmware) -> Result<Self> {
+    async fn attach(device: &UsbDeviceInfo, firmware: Firmware) -> Result<Self> {
         let serial_ports = device.get_serial_ports(2).await?;
 
         debug!(
@@ -266,7 +270,7 @@ impl BitaxeDevice {
             emc2101,
             regulator,
             reset_line,
-            serial_number: device.serial_number,
+            serial_number: device.serial_number.clone(),
         })
     }
 
@@ -283,7 +287,7 @@ impl BitaxeDevice {
             regulator: self.regulator.clone(),
             thread_shutdown,
             board_name,
-            board_model: MODEL,
+            board_model: MODEL.name,
             board_serial: self.serial_number.clone(),
             bad_thermal_count: 0,
             reset_line: self.reset_line.clone(),

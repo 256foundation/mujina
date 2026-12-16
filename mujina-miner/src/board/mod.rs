@@ -9,11 +9,13 @@ use futures::future::BoxFuture;
 use tokio::sync::watch;
 
 use crate::{
-    api_client::types::BoardTelemetry, asic::hash_thread::HashThread, systree::Cursor,
+    api_client::types::BoardTelemetry,
+    asic::hash_thread::HashThread,
+    systree::{Claim, Cursor},
     transport::UsbDeviceInfo,
 };
 
-pub use attributes::BoardAttributes;
+pub use attributes::{BoardAttributes, BoardModel};
 
 /// Returned by board factory functions with everything the backplane
 /// needs to integrate a board into the system.
@@ -21,8 +23,10 @@ pub struct BackplaneConnector {
     /// Board identification and metadata.
     pub info: BoardInfo,
 
-    /// The board's attributes in the systree.
-    pub attrs: BoardAttributes,
+    /// Systree claim for this board.
+    ///
+    /// Dropping the claim removes the board from the systree.
+    pub claim: Claim,
 
     /// Hash threads ready to be scheduled.
     pub threads: Vec<Box<dyn HashThread>>,
@@ -38,11 +42,11 @@ pub struct BackplaneConnector {
 /// Information about a board.
 #[derive(Debug, Clone)]
 pub struct BoardInfo {
-    /// Board model/type (e.g., "Bitaxe Gamma")
+    /// Board model/type (e.g., "Bitaxe Gamma").
     pub model: String,
-    /// Board firmware version if available
-    pub firmware_version: Option<String>,
-    /// Serial number if available
+    /// Systree key identifying this board (e.g., "bitaxe-gamma-e2f5").
+    pub key: String,
+    /// Serial number if available.
     pub serial_number: Option<String>,
 }
 
