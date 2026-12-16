@@ -82,9 +82,15 @@ impl ChipConfig {
 
     /// Returns the sweep deadline for `pll` on a chain of `chip_count` chips.
     ///
-    /// Each core advances one candidate per hash clock and the register
-    /// counts two crystal periods per unit. Subtracts a 200-unit guard for
-    /// the measured ~130-unit overrun so each sweep stays inside its slice.
+    /// A core's slice is the nonce space divided among the cores
+    /// and the chips, each rounded up to a power of two, and no
+    /// wider than the counter the core sweeps. A core advances one
+    /// candidate per hash clock, the register counts two crystal
+    /// periods at a time, and the hash clock is the crystal times
+    /// `fb_div` over the other three dividers, so the slice in
+    /// register units reduces to integer arithmetic. The sweep
+    /// overruns its deadline by about 130 units, so a 200-unit guard
+    /// comes off, keeping the sweep inside the slice.
     pub fn hash_counting_number(&self, pll: PllDivider, chip_count: usize) -> HashCountingNumber {
         const GUARD_UNITS: u64 = 200;
         let cores_up = u64::from(self.cores.next_power_of_two());
