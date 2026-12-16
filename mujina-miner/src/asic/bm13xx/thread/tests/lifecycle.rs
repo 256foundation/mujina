@@ -166,6 +166,7 @@ async fn publishes_a_node_per_chip() {
                 "fault": null,
                 "hashes_per_s": 1_200_000_000_000_u64,
                 "target_power_fraction": null,
+                "chip_voltage_offset_v": 0.0,
                 "power_fraction": 1.0,
                 "power_ceiling_fraction": 1.0,
                 "chips": {"0": {
@@ -599,6 +600,8 @@ async fn a_stopped_chain_stays_off_through_changes_of_power_and_voltage() {
     log.at(2 * SETTLED_MS).await;
     board.flags.power_ceiling.send(0.8).unwrap();
     log.at(3 * SETTLED_MS).await;
+    board.set_offset(Voltage::from_mv(10));
+    log.at(4 * SETTLED_MS).await;
     let floor = Voltage::from_uv(rail_need(clock_at(1.0)).uv() + 200_000);
     let mut other = board.flags.regulator.consumer("other");
     other.set_voltage(floor..=RAIL_TOP).await.unwrap();
@@ -680,6 +683,8 @@ async fn a_faulted_thread_keeps_its_work_and_starts_nothing_by_itself() {
     log.at(2 * SETTLED_MS).await;
     board.flags.power_ceiling.send(0.8).unwrap();
     log.at(3 * SETTLED_MS).await;
+    board.set_offset(Voltage::from_mv(10));
+    log.at(4 * SETTLED_MS).await;
     let floor = Voltage::from_uv(rail_need(clock_at(1.0)).uv() + 200_000);
     let mut other = board.flags.regulator.consumer("other");
     other.set_voltage(floor..=RAIL_TOP).await.unwrap();
