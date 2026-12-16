@@ -48,7 +48,7 @@ use crate::{
         fan::FanAttributes,
         tps546::{Tps546, Tps546Config, Tps546Regulator},
     },
-    regulator::{Constraints, Regulator, RegulatorAttributes},
+    regulator::{ClientRequest, Constraints, Regulator, RegulatorAttributes},
     systree::{Cursor, Report, WriteGuard},
     tracing::prelude::*,
     transport::{
@@ -159,7 +159,7 @@ async fn create_from_usb(
     };
 
     let (board, claim) = BoardAttributes::attach_usb(&boards, MODEL, &device);
-    let attrs = BitaxeAttributes::attach(board.clone());
+    let (attrs, client_request) = BitaxeAttributes::attach(board.clone(), &hardware.regulator);
 
     let info = BoardInfo {
         model: MODEL.name.to_string(),
@@ -169,6 +169,10 @@ async fn create_from_usb(
 
     let cancel = CancellationToken::new();
     let monitor_handle = hardware.spawn_monitor(attrs, thread_shutdown_tx, cancel.clone());
+
+    // Track client voltage bounds as a separate regulator consumer
+    // alongside the hash thread until board shutdown.
+    tokio::spawn(client_request.follow(cancel.clone()));
 
     let BitaxeDevice {
         data_reader,
@@ -245,20 +249,26 @@ struct BitaxeAttributes {
 
 impl BitaxeAttributes {
     /// Attaches Bitaxe-specific attributes under `board`'s cursor.
-    fn attach(board: BoardAttributes) -> Self {
+    ///
+    /// Returns the attached attributes and a [`ClientRequest`] handle
+    /// for applying client voltage bounds to `regulator`.
+    fn attach(board: BoardAttributes, regulator: &Regulator) -> (Self, ClientRequest) {
         let sys = board.cursor().clone();
+        let (core, client_request) =
+            RegulatorAttributes::attach(&sys.child("regulators").child("core"), regulator);
 
-        Self {
+        let attributes = Self {
             chip_0_temperature: sys
                 .child("threads")
                 .child("0")
                 .child("chips")
                 .child("0")
                 .report("temperature", None),
-            core: RegulatorAttributes::attach(&sys.child("regulators").child("core")),
+            core,
             fan: FanAttributes::attach(&sys.child("fans").child("0")),
             board,
-        }
+        };
+        (attributes, client_request)
     }
 
     /// Acquires a write guard on the systree.

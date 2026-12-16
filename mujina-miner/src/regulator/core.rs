@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::mem;
 use std::ops::RangeInclusive;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -177,6 +177,13 @@ impl Regulator {
         Ok(())
     }
 
+    /// Returns a handle that does not keep the regulator alive.
+    pub(super) fn downgrade(&self) -> WeakRegulator {
+        WeakRegulator {
+            shared: Arc::downgrade(&self.shared),
+        }
+    }
+
     /// Replaces a consumer's voltage request and moves the output.
     ///
     /// `None` withdraws the request, and writes nothing when the
@@ -345,6 +352,25 @@ impl Regulator {
     /// Returns whether a consumer missed events, and forgets it.
     pub(super) fn take_behind(&self, consumer: ConsumerId) -> bool {
         mem::take(&mut self.shared.table.lock().entry(consumer).behind)
+    }
+}
+
+/// A handle on a regulator that does not keep it alive.
+///
+/// It is for code that outlives the board, such as the validator of
+/// a setting that stays in the tree while its board is away. A
+/// [`Regulator`] there would keep the driver, and the bus under it,
+/// open.
+#[derive(Clone)]
+pub(super) struct WeakRegulator {
+    shared: Weak<Shared>,
+}
+
+impl WeakRegulator {
+    /// Returns the regulator, or `None` once its last handle is gone.
+    pub(super) fn upgrade(&self) -> Option<Regulator> {
+        let shared = self.shared.upgrade()?;
+        Some(Regulator { shared })
     }
 }
 

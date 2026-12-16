@@ -1,13 +1,10 @@
 //! Tests for the regulator, against a fake driver.
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::anyhow;
-use async_trait::async_trait;
-use parking_lot::Mutex;
 use tokio::time::{Instant, sleep, timeout};
 
+use super::fake::{FakeChip, Health, Write};
 use super::*;
 use crate::types::Voltage;
 
@@ -16,98 +13,6 @@ const RAMP_RATE: RampRate = RampRate::from_uv_per_us(10);
 
 /// The output's turn-on time in the tests.
 const TURN_ON_TIME: Duration = Duration::from_millis(5);
-
-/// A chip that records what its driver wrote.
-#[derive(Clone, Default)]
-struct FakeChip {
-    state: Arc<Mutex<State>>,
-}
-
-#[derive(Default)]
-struct State {
-    writes: Vec<Write>,
-    health: Health,
-}
-
-/// One write the chip took.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Write {
-    SetPoint(Voltage),
-    Enable,
-    Disable,
-}
-
-/// How the chip answers a write.
-#[derive(Clone, Copy, Default)]
-enum Health {
-    #[default]
-    Ready,
-    NotReady,
-    Failing,
-    /// Fails a write of the set point and takes the others.
-    FailingSetPoints,
-}
-
-impl FakeChip {
-    /// Returns the writes the chip took, in order.
-    fn writes(&self) -> Vec<Write> {
-        self.state.lock().writes.clone()
-    }
-
-    /// Returns the set point the chip has, if one was written.
-    fn set_point(&self) -> Option<Voltage> {
-        self.writes().iter().rev().find_map(|write| match write {
-            Write::SetPoint(voltage) => Some(*voltage),
-            _ => None,
-        })
-    }
-
-    /// Returns whether the chip's output is on.
-    fn is_on(&self) -> bool {
-        self.writes()
-            .iter()
-            .rev()
-            .find_map(|write| match write {
-                Write::Enable => Some(true),
-                Write::Disable => Some(false),
-                Write::SetPoint(_) => None,
-            })
-            .unwrap_or(false)
-    }
-
-    fn turn(&self, health: Health) {
-        self.state.lock().health = health;
-    }
-
-    fn take(&self, write: Write) -> Result<(), DriverError> {
-        let mut state = self.state.lock();
-        match (state.health, write) {
-            (Health::NotReady, _) => Err(DriverError::NotReady),
-            (Health::Failing, _) | (Health::FailingSetPoints, Write::SetPoint(_)) => {
-                Err(DriverError::Failed(anyhow!("the bus did not answer")))
-            }
-            (Health::Ready | Health::FailingSetPoints, _) => {
-                state.writes.push(write);
-                Ok(())
-            }
-        }
-    }
-}
-
-#[async_trait]
-impl Driver for FakeChip {
-    async fn set_voltage(&mut self, voltage: Voltage) -> Result<(), DriverError> {
-        self.take(Write::SetPoint(voltage))
-    }
-
-    async fn enable(&mut self) -> Result<(), DriverError> {
-        self.take(Write::Enable)
-    }
-
-    async fn disable(&mut self) -> Result<(), DriverError> {
-        self.take(Write::Disable)
-    }
-}
 
 fn mv(mv: i32) -> Voltage {
     Voltage::from_mv(mv)

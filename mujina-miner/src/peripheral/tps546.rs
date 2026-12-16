@@ -2022,4 +2022,41 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sync_after_configuration_writes_the_set_point_recorded_before_it() {
+        let (driver, tps) = driver_over(init_table());
+        let constraints = Constraints {
+            voltage: Voltage::from_volts(1.0)..=Voltage::from_volts(1.3),
+            ramp_rate: RampRate::INSTANT,
+            turn_on_time: Duration::ZERO,
+        };
+        let regulator = Regulator::new(Box::new(driver), constraints);
+        let mut client = regulator.consumer("client");
+
+        // A client's bounds, set while the input supply is off
+        let floor = Voltage::from_volts(1.2);
+        client
+            .set_voltage(floor..=Voltage::from_volts(1.3))
+            .await
+            .expect("the request is recorded");
+        let early = regulator.sync().await;
+        assert!(
+            matches!(early, Err(regulator::Error::Driver(DriverError::NotReady))),
+            "{early:?}"
+        );
+
+        configure(&tps).await;
+        let configured = tps.lock().await.i2c.writes.len();
+        regulator.sync().await.expect("the chip is configured");
+
+        // The set point alone. The output stays as it is.
+        let mut chip = tps.lock().await;
+        let set_point = chip.encode_voltage(floor.volts()).await.unwrap();
+        let [low, high] = set_point.to_le_bytes();
+        assert_eq!(
+            chip.i2c.writes[configured..],
+            [vec![PmbusCommand::VoutCommand.as_u8(), low, high]]
+        );
+    }
 }
