@@ -6,7 +6,7 @@
 use anyhow::{Result, anyhow};
 use tokio::sync::watch;
 
-use super::{BackplaneConnector, BoardAttributes, BoardInfo, VirtualBoardDescriptor};
+use super::{BackplaneConnector, BoardAttributes, BoardInfo, BoardModel, VirtualBoardDescriptor};
 use crate::{
     api_client::types::BoardTelemetry,
     asic::hash_thread::HashThread,
@@ -14,13 +14,23 @@ use crate::{
     systree::Cursor,
 };
 
-/// The name this board reports as its model.
-const MODEL: &str = "CPU Miner";
+/// Board model reported by the CPU miner.
+const MODEL: BoardModel = BoardModel {
+    name: "CPU Miner",
+    key: "cpu-miner",
+};
+
+/// Fixed serial number for the virtual CPU board.
+///
+/// A daemon runs at most one CPU board, so its identity does not vary.
+/// Deriving the serial from the thread count would relocate saved
+/// settings whenever the thread count changes.
+const SERIAL: &str = "0";
 
 inventory::submit! {
     VirtualBoardDescriptor {
         device_type: "cpu_miner",
-        name: MODEL,
+        name: MODEL.name,
         create_fn: |boards| Box::pin(create_cpu_board(boards)),
     }
 }
@@ -31,13 +41,13 @@ async fn create_cpu_board(boards: Cursor) -> Result<BackplaneConnector> {
 
     let board_name = format!("cpu-{}x{}%", config.thread_count, config.duty_percent);
 
-    let info = BoardInfo {
-        model: MODEL.into(),
-        firmware_version: None,
-        serial_number: Some(board_name.clone()),
-    };
+    let (attrs, claim) = BoardAttributes::attach(&boards, MODEL, SERIAL);
 
-    let attrs = BoardAttributes::attach(&boards.child(&board_name), MODEL);
+    let info = BoardInfo {
+        model: MODEL.name.into(),
+        key: attrs.key().into(),
+        serial_number: Some(SERIAL.into()),
+    };
 
     let initial_state = BoardTelemetry {
         name: board_name.clone(),
@@ -59,7 +69,7 @@ async fn create_cpu_board(boards: Cursor) -> Result<BackplaneConnector> {
 
     Ok(BackplaneConnector {
         info,
-        attrs,
+        claim,
         threads,
         telemetry_rx,
         shutdown: None,

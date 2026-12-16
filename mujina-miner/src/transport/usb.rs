@@ -103,6 +103,24 @@ pub struct UsbDeviceInfo {
 }
 
 impl UsbDeviceInfo {
+    /// Returns an identifier for this device within its model.
+    ///
+    /// Uses the USB serial number when present. Otherwise returns
+    /// `usb-` followed by the final segment of the device path, which
+    /// on Linux is the bus and port path (for example `usb-1-2.3`). A
+    /// port-based identifier changes if the device moves to another
+    /// port.
+    pub fn identity(&self) -> String {
+        match &self.serial_number {
+            Some(serial) => serial.clone(),
+            None => {
+                let path = self.device_path.as_str();
+                let place = path.rsplit('/').next().unwrap_or(path);
+                format!("usb-{place}")
+            }
+        }
+    }
+
     /// Get serial ports associated with this USB device.
     ///
     /// Waits for at least `expected` device nodes to appear and
@@ -273,5 +291,45 @@ impl Default for UsbDeviceInfo {
             product: None,
             device_path: DevicePath::new(""),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns a device at a path, with a serial number or without.
+    fn device(serial: Option<&str>, path: &str) -> UsbDeviceInfo {
+        UsbDeviceInfo {
+            serial_number: serial.map(str::to_string),
+            device_path: DevicePath::new(path),
+            ..Default::default()
+        }
+    }
+
+    const HUB_PORT: &str = "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.3";
+
+    #[test]
+    fn a_serial_number_is_a_devices_identity() {
+        assert_eq!(device(Some("e2f56f9b"), HUB_PORT).identity(), "e2f56f9b");
+    }
+
+    #[test]
+    fn a_device_with_no_serial_number_is_known_by_its_port() {
+        assert_eq!(device(None, HUB_PORT).identity(), "usb-1-2.3");
+        assert_eq!(
+            device(None, "IOKit:0x14200000").identity(),
+            "usb-IOKit:0x14200000"
+        );
+    }
+
+    #[test]
+    fn two_devices_with_no_serial_number_have_two_identities() {
+        let other_port = "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.4";
+
+        assert_ne!(
+            device(None, HUB_PORT).identity(),
+            device(None, other_port).identity()
+        );
     }
 }
