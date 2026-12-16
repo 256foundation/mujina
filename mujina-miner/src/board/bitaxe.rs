@@ -592,6 +592,7 @@ async fn init_power_controller(i2c: BitaxeRawI2c) -> Result<Tps546<BitaxeRawI2c>
         vout_min: Voltage::from_volts(1.0),
         vout_max: Voltage::from_volts(2.0),
         vout_command: Voltage::from_volts(1.15),
+        vout_transition_rate: 1.0,
 
         vout_ov_fault_limit: Ratio::from_factor(1.25),
         vout_ov_warn_limit: Ratio::from_factor(1.16),

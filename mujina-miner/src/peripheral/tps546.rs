@@ -62,6 +62,10 @@ pub struct Tps546Config {
     pub vout_max: Voltage,
     /// Initial output voltage command.
     pub vout_command: Voltage,
+    /// Output voltage slew rate in mV/us.
+    ///
+    /// The chip supports 0.063--15.933 mV/us.
+    pub vout_transition_rate: f32,
 
     // Output voltage protection and margining. Each value is a
     // ratio of VOUT_COMMAND. The REL bit in VOUT_MODE is set on
@@ -347,6 +351,16 @@ impl<I2C: I2c> Tps546<I2C> {
         trace!("Setting VOUT_MIN: {:.2}V", self.config.vout_min.volts());
         let vout_min = self.encode_voltage(self.config.vout_min.volts()).await?;
         self.write_word(PmbusCommand::VoutMin, vout_min).await?;
+
+        trace!(
+            "Setting VOUT_TRANSITION_RATE: {:.3}mV/us",
+            self.config.vout_transition_rate
+        );
+        self.write_word(
+            PmbusCommand::VoutTransitionRate,
+            transition_rate_word(self.config.vout_transition_rate),
+        )
+        .await?;
 
         // Output voltage protection (ratios of VOUT_COMMAND)
         trace!(
@@ -1039,6 +1053,12 @@ impl<I2C: I2c> Tps546<I2C> {
             vout_min
         );
 
+        let transition_rate = self.read_word(PmbusCommand::VoutTransitionRate).await?;
+        debug!(
+            "VOUT_TRANSITION_RATE: {:.3}mV/us",
+            self.slinear11_to_float(transition_rate)
+        );
+
         // Current Configuration and Limits
         debug!("--- Current Configuration ---");
 
@@ -1418,6 +1438,19 @@ impl<I2C: I2c> Tps546<I2C> {
     }
 }
 
+/// Encodes a transition rate in mV/us for VOUT_TRANSITION_RATE.
+///
+/// The chip gives this register an exponent of -4, so the rate is
+/// written in sixteenths under that exponent and not under whichever
+/// exponent fits the value best. The chip accepts 1--255 sixteenths
+/// and flags a value outside that range as invalid data.
+fn transition_rate_word(mv_per_us: f32) -> u16 {
+    const EXPONENT_MINUS_4: u16 = 0b11100 << 11;
+    const MANTISSA_MAX: f32 = 255.0;
+    let sixteenths = (mv_per_us * 16.0).round().clamp(1.0, MANTISSA_MAX);
+    EXPONENT_MINUS_4 | sixteenths as u16
+}
+
 /// Consumer handle on a shared TPS546.
 pub struct Tps546Regulator<I2C: I2c> {
     tps546: Arc<Mutex<Tps546<I2C>>>,
@@ -1530,6 +1563,7 @@ mod tests {
             vout_min: Voltage::from_volts(1.0),
             vout_max: Voltage::from_volts(2.0),
             vout_command: Voltage::from_volts(1.15),
+            vout_transition_rate: 1.0,
             vout_ov_fault_limit: Ratio::from_factor(1.25),
             vout_ov_warn_limit: Ratio::from_factor(1.16),
             vout_margin_high: Ratio::from_factor(1.10),
@@ -1685,6 +1719,35 @@ mod tests {
                 "{command:?} written without tuning"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn init_writes_the_ramp_rate() {
+        let config = Tps546Config {
+            vout_transition_rate: 0.5,
+            ..config()
+        };
+        let mut tps = Tps546::new(init_table(), config);
+
+        tps.init().await.expect("init against the mock");
+
+        // 0.5 mV/us in sixteenths, under the exponent of -4.
+        assert_eq!(
+            tps.i2c.writes_of(PmbusCommand::VoutTransitionRate),
+            vec![&[0x27, 0x08, 0xE0][..]]
+        );
+    }
+
+    #[test]
+    fn a_transition_rate_is_written_in_sixteenths_within_the_chips_range() {
+        // Exponent -4 in the top five bits, the mantissa below.
+        assert_eq!(transition_rate_word(1.0), 0xE010);
+        assert_eq!(transition_rate_word(0.0625), 0xE001);
+        assert_eq!(transition_rate_word(15.9375), 0xE0FF);
+
+        // Rates the chip does not offer go to the nearest end.
+        assert_eq!(transition_rate_word(0.0), 0xE001);
+        assert_eq!(transition_rate_word(64.0), 0xE0FF);
     }
 
     /// STATUS_WORD with only PGOOD and OFF set, as the chip reports
