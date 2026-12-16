@@ -52,8 +52,14 @@ impl RampRate {
     ///
     /// This is the unit of the PMBus `VOUT_TRANSITION_RATE`, so a
     /// board can give the regulator and its chip the same number.
+    /// Non-positive or non-finite rates return
+    /// [`INSTANT`](Self::INSTANT). Positive rates below 1 uV/us clamp
+    /// up to 1 uV/us so they never become instant.
     pub fn from_mv_per_us(rate: f32) -> Self {
-        Self::from_uv_per_us((rate * 1000.0).round() as u32)
+        if rate <= 0.0 || !rate.is_finite() {
+            return Self::INSTANT;
+        }
+        Self::from_uv_per_us(((rate * 1000.0).round() as u32).max(1))
     }
 
     /// Returns the time a move between two set points takes.

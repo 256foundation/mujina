@@ -469,7 +469,7 @@ impl BitaxeMonitor {
             )
         };
 
-        let core = self.tps546.lock().await.read_telemetry().await;
+        let core = self.tps546.lock().await.read_telemetry().await.readings;
 
         const EXPECTED_MIN_C: f32 = 0.0;
         const EXPECTED_MAX_C: f32 = 120.0;
@@ -633,7 +633,7 @@ fn power_controller_config() -> Tps546Config {
 
         vin_on: Voltage::from_volts(4.8),
         vin_off: Voltage::from_volts(4.5),
-        vin_uv_warn_limit: Voltage::from_volts(0.0), // Disabled due to TI bug
+        vin_uv_warn_limit: None, // Disabled due to TI bug
         vin_ov_fault_limit: Voltage::from_volts(6.5),
         vin_ov_fault_response: 0xB7,
 

@@ -15,7 +15,7 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use super::pmbus::{self, PmbusCommand, StatusDecoder, VoutMode, linear11};
-use crate::hw_trait::I2c;
+use crate::hw_trait::{HwError, I2c};
 use crate::regulator::{Constraints, Driver, DriverError, RampRate, RegulatorReadings};
 use crate::types::{Current, Power, Ratio, Temperature, Voltage};
 
@@ -31,7 +31,7 @@ pub mod constants {
 }
 
 // Use constants for driver
-use constants::{DEFAULT_ADDRESS as TPS546_I2C_ADDR, DEVICE_ID1, DEVICE_ID2, DEVICE_ID3};
+use constants::{DEFAULT_ADDRESS, DEVICE_ID1, DEVICE_ID2, DEVICE_ID3};
 
 /// TPS546 configuration parameters
 #[derive(Debug, Clone)]
@@ -47,8 +47,9 @@ pub struct Tps546Config {
     pub vin_on: Voltage,
     /// Input voltage turn-off threshold.
     pub vin_off: Voltage,
-    /// Input undervoltage warning limit.
-    pub vin_uv_warn_limit: Voltage,
+    /// Input undervoltage warning limit, or `None` to leave the chip's
+    /// stored value alone.
+    pub vin_uv_warn_limit: Option<Voltage>,
     /// Input overvoltage fault limit.
     pub vin_ov_fault_limit: Voltage,
     /// Input overvoltage fault response byte
@@ -147,10 +148,14 @@ impl Tps546Config {
     /// takes. A board that allows less than the chip narrows the
     /// range.
     pub fn constraints(&self) -> Constraints {
-        let turn_on_ms = (self.ton_delay + self.ton_rise).max(0) as u64;
+        let turn_on_ms = (self.ton_delay.max(0) as u64) + (self.ton_rise.max(0) as u64);
+        // Round down to uV/us from the quantized sixteenths written
+        // to the chip so software never waits less than hardware.
+        let uv_per_us =
+            u32::from(transition_rate_sixteenths(self.vout_transition_rate)) * 1000 / 16;
         Constraints {
             voltage: self.vout_min..=self.vout_max,
-            ramp_rate: RampRate::from_mv_per_us(self.vout_transition_rate),
+            ramp_rate: RampRate::from_uv_per_us(uv_per_us),
             turn_on_time: Duration::from_millis(turn_on_ms),
         }
     }
@@ -177,11 +182,36 @@ pub struct PowerStageTuning {
     pub iout_cal_offset: u16,
 }
 
+/// Outcome of one telemetry pass against a TPS546.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tps546Telemetry {
+    /// Measurements read during this pass (`None` for any read that
+    /// failed).
+    pub readings: RegulatorReadings,
+    /// Health and reachability observed on the chip during this pass.
+    pub status: TelemetryStatus,
+}
+
+/// Health and reachability of a TPS546 from a telemetry pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TelemetryStatus {
+    /// The chip answered and reported no critical faults.
+    Ok,
+    /// The chip answered and reported a critical PMBus fault, which
+    /// was logged and cleared.
+    Fault(String),
+    /// An I2C transport error prevented talking to the chip (for
+    /// example, input power was lost).
+    Unreachable,
+}
+
 /// TPS546 error types
 #[derive(Error, Debug)]
 pub enum Tps546Error {
     #[error("Device ID mismatch")]
     DeviceIdMismatch,
+    #[error("VOUT_MODE 0x{0:02x} does not have the REL bit set")]
+    UnsupportedVoutMode(u8),
     #[error("Voltage out of range: {0:.2}V (min: {1:.2}V, max: {2:.2}V)")]
     VoltageOutOfRange(f32, f32, f32),
     #[error("PMBus fault detected: {0}")]
@@ -193,6 +223,7 @@ pub enum Tps546Error {
 /// TPS546 driver
 pub struct Tps546<I2C> {
     i2c: I2C,
+    address: u8,
     config: Tps546Config,
     /// Cached VOUT_MODE value to avoid redundant reads
     cached_vout_mode: Option<u8>,
@@ -201,10 +232,16 @@ pub struct Tps546<I2C> {
 }
 
 impl<I2C: I2c> Tps546<I2C> {
-    /// Create a new TPS546 instance
+    /// Creates a TPS546 driver at the default I2C address (`0x24`).
     pub fn new(i2c: I2C, config: Tps546Config) -> Self {
+        Self::with_address(i2c, DEFAULT_ADDRESS, config)
+    }
+
+    /// Creates a TPS546 driver at the given 7-bit I2C address.
+    pub fn with_address(i2c: I2C, address: u8, config: Tps546Config) -> Self {
         Self {
             i2c,
+            address,
             config,
             cached_vout_mode: None,
             configured: false,
@@ -219,9 +256,20 @@ impl<I2C: I2c> Tps546<I2C> {
         self.configured
     }
 
+    /// Marks the chip unconfigured and clears the cached `VOUT_MODE`.
+    ///
+    /// A board monitor calls this when the chip's input supply is lost
+    /// so the driver reports `NotReady` until `init` succeeds again.
+    pub fn mark_unconfigured(&mut self) {
+        self.configured = false;
+        self.cached_vout_mode = None;
+    }
+
     /// Initialize the TPS546
     pub async fn init(&mut self) -> Result<()> {
         debug!("Initializing TPS546 power regulator");
+        self.configured = false;
+        self.cached_vout_mode = None;
 
         // First verify device ID to ensure I2C communication is working
         self.verify_device_id().await?;
@@ -268,9 +316,14 @@ impl<I2C: I2c> Tps546<I2C> {
             config_desc.join(", ")
         );
 
-        // Read VOUT_MODE to verify data format (esp-miner does this)
+        // Read VOUT_MODE and verify the REL bit is set before writing
+        // relative OV/UV and margin ratios.
         let vout_mode = self.read_byte(PmbusCommand::VoutMode).await?;
         debug!("VOUT_MODE: 0x{:02X}", vout_mode);
+        if !VoutMode::new(vout_mode).is_relative() {
+            bail!(Tps546Error::UnsupportedVoutMode(vout_mode));
+        }
+        self.cached_vout_mode = Some(vout_mode);
 
         // Write entire configuration like esp-miner does
         self.write_config().await?;
@@ -309,15 +362,12 @@ impl<I2C: I2c> Tps546<I2C> {
         )
         .await?;
 
-        // Input voltage thresholds (handle UV_WARN_LIMIT bug like esp-miner)
-        if self.config.vin_uv_warn_limit.volts() > 0.0 {
-            trace!(
-                "Setting VIN_UV_WARN_LIMIT: {:.2}V",
-                self.config.vin_uv_warn_limit.volts()
-            );
+        // Input voltage thresholds
+        if let Some(limit) = self.config.vin_uv_warn_limit {
+            trace!("Setting VIN_UV_WARN_LIMIT: {:.2}V", limit.volts());
             self.write_word(
                 PmbusCommand::VinUvWarnLimit,
-                self.float_to_slinear11(self.config.vin_uv_warn_limit.volts())?,
+                self.float_to_slinear11(limit.volts())?,
             )
             .await?;
         }
@@ -364,6 +414,16 @@ impl<I2C: I2c> Tps546<I2C> {
         )
         .await?;
 
+        // Write VOUT_MAX and VOUT_MIN before VOUT_COMMAND so a prior
+        // NVM bound does not clamp VOUT_COMMAND and latch a warning.
+        trace!("Setting VOUT_MAX: {:.2}V", self.config.vout_max.volts());
+        let vout_max = self.encode_voltage(self.config.vout_max.volts()).await?;
+        self.write_word(PmbusCommand::VoutMax, vout_max).await?;
+
+        trace!("Setting VOUT_MIN: {:.2}V", self.config.vout_min.volts());
+        let vout_min = self.encode_voltage(self.config.vout_min.volts()).await?;
+        self.write_word(PmbusCommand::VoutMin, vout_min).await?;
+
         trace!(
             "Setting VOUT_COMMAND: {:.2}V",
             self.config.vout_command.volts()
@@ -373,14 +433,6 @@ impl<I2C: I2c> Tps546<I2C> {
             .await?;
         self.write_word(PmbusCommand::VoutCommand, vout_command)
             .await?;
-
-        trace!("Setting VOUT_MAX: {:.2}V", self.config.vout_max.volts());
-        let vout_max = self.encode_voltage(self.config.vout_max.volts()).await?;
-        self.write_word(PmbusCommand::VoutMax, vout_max).await?;
-
-        trace!("Setting VOUT_MIN: {:.2}V", self.config.vout_min.volts());
-        let vout_min = self.encode_voltage(self.config.vout_min.volts()).await?;
-        self.write_word(PmbusCommand::VoutMin, vout_min).await?;
 
         trace!(
             "Setting VOUT_TRANSITION_RATE: {:.3}mV/us",
@@ -618,7 +670,7 @@ impl<I2C: I2c> Tps546<I2C> {
         let mut id_data = vec![0u8; 7]; // Length byte + 6 ID bytes
         self.i2c
             .write_read(
-                TPS546_I2C_ADDR,
+                self.address,
                 &[PmbusCommand::IcDeviceId.as_u8()],
                 &mut id_data,
             )
@@ -642,7 +694,7 @@ impl<I2C: I2c> Tps546<I2C> {
     /// Clear all faults
     pub async fn clear_faults(&mut self) -> Result<()> {
         self.i2c
-            .write(TPS546_I2C_ADDR, &[PmbusCommand::ClearFaults.as_u8()])
+            .write(self.address, &[PmbusCommand::ClearFaults.as_u8()])
             .await?;
         Ok(())
     }
@@ -727,10 +779,20 @@ impl<I2C: I2c> Tps546<I2C> {
 
     /// Read output current in milliamps
     pub async fn get_iout(&mut self) -> Result<u32> {
-        // Set phase to 0xFF to read all phases
+        // Set phase to 0xFF to read all phases, then restore the
+        // configured phase so later reads see the expected setting.
         self.write_byte(PmbusCommand::Phase, 0xFF).await?;
 
-        let value = self.read_word(PmbusCommand::ReadIout).await?;
+        let read_result = self.read_word(PmbusCommand::ReadIout).await;
+        let restore_result = if self.config.phase != 0xFF {
+            self.write_byte(PmbusCommand::Phase, self.config.phase)
+                .await
+        } else {
+            Ok(())
+        };
+
+        let value = read_result?;
+        restore_result?;
         let amps = self.slinear11_to_float(value);
         Ok((amps * 1000.0) as u32)
     }
@@ -751,34 +813,65 @@ impl<I2C: I2c> Tps546<I2C> {
 
     /// Reads the chip's status and telemetry for one monitor pass.
     ///
-    /// A fault in the status is logged and cleared, and the reads
-    /// go on.
-    pub async fn read_telemetry(&mut self) -> RegulatorReadings {
-        if let Err(e) = self.check_status().await {
-            error!("Power controller fault: {}", e);
-            if let Err(e) = self.clear_faults().await {
-                error!("Failed to clear faults: {}", e);
-            }
-        }
+    /// A PMBus fault in the status is logged, cleared, and reported in
+    /// [`Tps546Telemetry::status`], and the telemetry reads still run.
+    /// An I2C transport error aborts the pass immediately with
+    /// [`TelemetryStatus::Unreachable`] so an unpowered chip does not
+    /// trigger fault-clear writes or repeated failing reads.
+    pub async fn read_telemetry(&mut self) -> Tps546Telemetry {
+        let status = match self.check_status().await {
+            Ok(()) => TelemetryStatus::Ok,
+            Err(e) => match e.downcast_ref::<Tps546Error>() {
+                Some(Tps546Error::FaultDetected(desc)) => {
+                    let desc = desc.clone();
+                    error!("Power controller fault: {}", desc);
+                    if let Err(clear_err) = self.clear_faults().await {
+                        error!("Failed to clear faults: {}", clear_err);
+                        if clear_err.downcast_ref::<HwError>().is_some() {
+                            return Tps546Telemetry {
+                                readings: RegulatorReadings::default(),
+                                status: TelemetryStatus::Unreachable,
+                            };
+                        }
+                    }
+                    TelemetryStatus::Fault(desc)
+                }
+                _ => {
+                    debug!(error = %e, "Power controller unreachable during telemetry pass");
+                    return Tps546Telemetry {
+                        readings: RegulatorReadings::default(),
+                        status: TelemetryStatus::Unreachable,
+                    };
+                }
+            },
+        };
 
-        RegulatorReadings {
-            input_voltage: self.get_vin().await.ok(),
-            voltage: self.get_vout().await.ok(),
-            current: self
-                .get_iout()
-                .await
-                .ok()
-                .map(|ma| Current::from_ma(ma.into())),
-            power: self
-                .get_power()
-                .await
-                .ok()
-                .map(|mw| Power::from_mw(mw.into())),
-            temperature: self
-                .get_temperature()
-                .await
-                .ok()
-                .map(|c| Temperature::from_celsius(c as f32)),
+        let input_voltage = self.get_vin().await.ok();
+        let voltage = self.get_vout().await.ok();
+        let current_ma = self.get_iout().await.ok();
+        let current = current_ma.map(|ma| Current::from_ma(i64::from(ma)));
+        let power = match (voltage, current_ma) {
+            (Some(vout), Some(ma)) => {
+                let power_mw = (i64::from(vout.mv()) * i64::from(ma)) / 1000;
+                Some(Power::from_mw(power_mw))
+            }
+            _ => None,
+        };
+        let temperature = self
+            .get_temperature()
+            .await
+            .ok()
+            .map(|c| Temperature::from_celsius(c as f32));
+
+        Tps546Telemetry {
+            readings: RegulatorReadings {
+                input_voltage,
+                voltage,
+                current,
+                power,
+                temperature,
+            },
+            status,
         }
     }
 
@@ -800,11 +893,14 @@ impl<I2C: I2c> Tps546<I2C> {
             let vout_status = self.read_byte(PmbusCommand::StatusVout).await?;
             let desc = self.decode_status_vout(vout_status);
 
-            // OV and UV faults are critical - the output is not within safe operating range
+            // OV, UV, and TON_MAX faults are critical because the
+            // output is outside its safe operating range.
             let vout_flags = pmbus::StatusVout::from_bits_truncate(vout_status);
-            if vout_flags
-                .intersects(pmbus::StatusVout::VOUT_OV_FAULT | pmbus::StatusVout::VOUT_UV_FAULT)
-            {
+            if vout_flags.intersects(
+                pmbus::StatusVout::VOUT_OV_FAULT
+                    | pmbus::StatusVout::VOUT_UV_FAULT
+                    | pmbus::StatusVout::TON_MAX_FAULT,
+            ) {
                 error!(
                     "CRITICAL: VOUT fault detected: 0x{:02X} ({})",
                     vout_status,
@@ -1021,11 +1117,14 @@ impl<I2C: I2c> Tps546<I2C> {
             vout_max
         );
 
+        let vout_command = self.read_word(PmbusCommand::VoutCommand).await?;
+        let vout_command_v = self.decode_voltage(vout_command).await?;
+
         let vout_ov_fault = self.read_word(PmbusCommand::VoutOvFaultLimit).await?;
         let vout_ov_fault_v = self.decode_voltage(vout_ov_fault).await?;
         debug!(
             "VOUT_OV_FAULT_LIMIT: {:.2}V (raw: 0x{:04X})",
-            vout_ov_fault_v * self.config.vout_command.volts(),
+            vout_ov_fault_v * vout_command_v,
             vout_ov_fault
         );
 
@@ -1033,7 +1132,7 @@ impl<I2C: I2c> Tps546<I2C> {
         let vout_ov_warn_v = self.decode_voltage(vout_ov_warn).await?;
         debug!(
             "VOUT_OV_WARN_LIMIT: {:.2}V (raw: 0x{:04X})",
-            vout_ov_warn_v * self.config.vout_command.volts(),
+            vout_ov_warn_v * vout_command_v,
             vout_ov_warn
         );
 
@@ -1041,22 +1140,20 @@ impl<I2C: I2c> Tps546<I2C> {
         let vout_margin_high_v = self.decode_voltage(vout_margin_high).await?;
         debug!(
             "VOUT_MARGIN_HIGH: {:.2}V (raw: 0x{:04X})",
-            vout_margin_high_v * self.config.vout_command.volts(),
+            vout_margin_high_v * vout_command_v,
             vout_margin_high
         );
 
-        let vout_command = self.read_word(PmbusCommand::VoutCommand).await?;
         debug!(
             "VOUT_COMMAND: {:.2}V (raw: 0x{:04X})",
-            self.decode_voltage(vout_command).await?,
-            vout_command
+            vout_command_v, vout_command
         );
 
         let vout_margin_low = self.read_word(PmbusCommand::VoutMarginLow).await?;
         let vout_margin_low_v = self.decode_voltage(vout_margin_low).await?;
         debug!(
             "VOUT_MARGIN_LOW: {:.2}V (raw: 0x{:04X})",
-            vout_margin_low_v * self.config.vout_command.volts(),
+            vout_margin_low_v * vout_command_v,
             vout_margin_low
         );
 
@@ -1064,7 +1161,7 @@ impl<I2C: I2c> Tps546<I2C> {
         let vout_uv_warn_v = self.decode_voltage(vout_uv_warn).await?;
         debug!(
             "VOUT_UV_WARN_LIMIT: {:.2}V (raw: 0x{:04X})",
-            vout_uv_warn_v * self.config.vout_command.volts(),
+            vout_uv_warn_v * vout_command_v,
             vout_uv_warn
         );
 
@@ -1072,7 +1169,7 @@ impl<I2C: I2c> Tps546<I2C> {
         let vout_uv_fault_v = self.decode_voltage(vout_uv_fault).await?;
         debug!(
             "VOUT_UV_FAULT_LIMIT: {:.2}V (raw: 0x{:04X})",
-            vout_uv_fault_v * self.config.vout_command.volts(),
+            vout_uv_fault_v * vout_command_v,
             vout_uv_fault
         );
 
@@ -1359,14 +1456,14 @@ impl<I2C: I2c> Tps546<I2C> {
     async fn read_byte(&mut self, command: PmbusCommand) -> Result<u8> {
         let mut data = [0u8; 1];
         self.i2c
-            .write_read(TPS546_I2C_ADDR, &[command.as_u8()], &mut data)
+            .write_read(self.address, &[command.as_u8()], &mut data)
             .await?;
         Ok(data[0])
     }
 
     async fn write_byte(&mut self, command: PmbusCommand, data: u8) -> Result<()> {
         self.i2c
-            .write(TPS546_I2C_ADDR, &[command.as_u8(), data])
+            .write(self.address, &[command.as_u8(), data])
             .await?;
         Ok(())
     }
@@ -1374,7 +1471,7 @@ impl<I2C: I2c> Tps546<I2C> {
     async fn read_word(&mut self, command: PmbusCommand) -> Result<u16> {
         let mut data = [0u8; 2];
         self.i2c
-            .write_read(TPS546_I2C_ADDR, &[command.as_u8()], &mut data)
+            .write_read(self.address, &[command.as_u8()], &mut data)
             .await?;
         Ok(u16::from_le_bytes(data))
     }
@@ -1382,7 +1479,7 @@ impl<I2C: I2c> Tps546<I2C> {
     async fn write_word(&mut self, command: PmbusCommand, data: u16) -> Result<()> {
         let bytes = data.to_le_bytes();
         self.i2c
-            .write(TPS546_I2C_ADDR, &[command.as_u8(), bytes[0], bytes[1]])
+            .write(self.address, &[command.as_u8(), bytes[0], bytes[1]])
             .await?;
         Ok(())
     }
@@ -1393,7 +1490,7 @@ impl<I2C: I2c> Tps546<I2C> {
         buffer.push(command.as_u8());
         buffer.push(data.len() as u8);
         buffer.extend_from_slice(data);
-        self.i2c.write(TPS546_I2C_ADDR, &buffer).await?;
+        self.i2c.write(self.address, &buffer).await?;
         Ok(())
     }
 
@@ -1401,7 +1498,7 @@ impl<I2C: I2c> Tps546<I2C> {
         // PMBus block read: first byte is length, then data
         let mut buffer = vec![0u8; length + 1];
         self.i2c
-            .write_read(TPS546_I2C_ADDR, &[command.as_u8()], &mut buffer)
+            .write_read(self.address, &[command.as_u8()], &mut buffer)
             .await?;
 
         // First byte is the length; verify it matches expected value
@@ -1447,12 +1544,6 @@ impl<I2C: I2c> Tps546<I2C> {
         }
     }
 
-    /// Invalidate VOUT_MODE cache (call after writing to VOUT_MODE register)
-    #[expect(dead_code)]
-    fn invalidate_vout_mode_cache(&mut self) {
-        self.cached_vout_mode = None;
-    }
-
     /// Convert f32 to Linear16 format using cached VOUT_MODE
     async fn encode_voltage(&mut self, volts: f32) -> Result<u16> {
         let vout_mode = VoutMode::new(self.get_vout_mode().await?);
@@ -1468,6 +1559,19 @@ impl<I2C: I2c> Tps546<I2C> {
     }
 }
 
+/// Quantizes a slew rate to sixteenths of a mV/us (1--255).
+///
+/// The chip gives `VOUT_TRANSITION_RATE` an exponent of -4 and
+/// accepts mantissas 1--255. NaN falls back to the slowest rate
+/// (1/16 mV/us).
+fn transition_rate_sixteenths(mv_per_us: f32) -> u16 {
+    const MANTISSA_MAX: f32 = 255.0;
+    if mv_per_us.is_nan() {
+        return 1;
+    }
+    (mv_per_us * 16.0).round().clamp(1.0, MANTISSA_MAX) as u16
+}
+
 /// Encodes a transition rate in mV/us for VOUT_TRANSITION_RATE.
 ///
 /// The chip gives this register an exponent of -4, so the rate is
@@ -1476,9 +1580,7 @@ impl<I2C: I2c> Tps546<I2C> {
 /// and flags a value outside that range as invalid data.
 fn transition_rate_word(mv_per_us: f32) -> u16 {
     const EXPONENT_MINUS_4: u16 = 0b11100 << 11;
-    const MANTISSA_MAX: f32 = 255.0;
-    let sixteenths = (mv_per_us * 16.0).round().clamp(1.0, MANTISSA_MAX);
-    EXPONENT_MINUS_4 | sixteenths as u16
+    EXPONENT_MINUS_4 | transition_rate_sixteenths(mv_per_us)
 }
 
 /// Regulator driver over a shared TPS546.
@@ -1520,8 +1622,14 @@ impl<I2C: I2c + Send> Driver for Tps546Regulator<I2C> {
         // The turn-off goes out even before the chip is configured.
         // A chip whose configuration failed part-way may still have
         // its output on, and an emergency stop must reach it.
+        // Only I2C transport failures map to NotReady when
+        // unconfigured. Chip-level rejections such as
+        // OperationNotAccepted remain Failed so the regulator does
+        // not trust stale state.
         match tps546.disable_output().await {
-            Err(_) if !tps546.is_configured() => Err(DriverError::NotReady),
+            Err(err) if !tps546.is_configured() && err.downcast_ref::<HwError>().is_some() => {
+                Err(DriverError::NotReady)
+            }
             result => result.map_err(DriverError::Failed),
         }
     }
@@ -1538,11 +1646,13 @@ mod tests {
     /// Mock I2C bus backed by a table of PMBus registers.
     ///
     /// Reads of registers not in the table fail. Each register
-    /// read and each write transaction is recorded.
+    /// read, each write transaction, and each addressed device is
+    /// recorded.
     struct RegisterTable {
         registers: HashMap<u8, Vec<u8>>,
         reads: Vec<u8>,
         writes: Vec<Vec<u8>>,
+        addresses: Vec<u8>,
     }
 
     impl RegisterTable {
@@ -1554,6 +1664,7 @@ mod tests {
                     .collect(),
                 reads: Vec::new(),
                 writes: Vec::new(),
+                addresses: Vec::new(),
             }
         }
 
@@ -1569,7 +1680,8 @@ mod tests {
 
     #[async_trait]
     impl I2c for RegisterTable {
-        async fn write(&mut self, _addr: u8, data: &[u8]) -> HwResult<()> {
+        async fn write(&mut self, addr: u8, data: &[u8]) -> HwResult<()> {
+            self.addresses.push(addr);
             self.writes.push(data.to_vec());
             Ok(())
         }
@@ -1578,7 +1690,8 @@ mod tests {
             Err(HwError::NotSupported("plain read".into()))
         }
 
-        async fn write_read(&mut self, _addr: u8, write: &[u8], read: &mut [u8]) -> HwResult<()> {
+        async fn write_read(&mut self, addr: u8, write: &[u8], read: &mut [u8]) -> HwResult<()> {
+            self.addresses.push(addr);
             let command = write[0];
             self.reads.push(command);
             let bytes = self
@@ -1600,7 +1713,7 @@ mod tests {
             frequency_switch_khz: 650,
             vin_on: Voltage::from_volts(4.8),
             vin_off: Voltage::from_volts(4.5),
-            vin_uv_warn_limit: Voltage::from_volts(0.0),
+            vin_uv_warn_limit: None,
             vin_ov_fault_limit: Voltage::from_volts(6.5),
             vin_ov_fault_response: 0xB7,
             vout_scale_loop: 0.25,
@@ -1634,15 +1747,17 @@ mod tests {
         }
     }
 
-    /// The registers `init` reads: a TPS546D24S device id, a
-    /// VOUT_MODE with exponent -9, and a clean STATUS_WORD.
+    /// Returns the registers `init` reads.
+    ///
+    /// Includes a TPS546D24S device ID, a relative VOUT_MODE with
+    /// exponent -9 (`0x97`), and a clean STATUS_WORD.
     fn init_table() -> RegisterTable {
         RegisterTable::new(&[
             (
                 PmbusCommand::IcDeviceId,
                 &[6, 0x54, 0x49, 0x54, 0x6D, 0x24, 0x62],
             ),
-            (PmbusCommand::VoutMode, &[0x17]),
+            (PmbusCommand::VoutMode, &[0x97]),
             (PmbusCommand::StatusWord, &[0x00, 0x00]),
         ])
     }
@@ -1691,7 +1806,7 @@ mod tests {
     /// Simulates a 12 V input and a 1.25 V output at 10 A.
     fn telemetry_table(status: &[(PmbusCommand, &[u8])]) -> RegisterTable {
         let mut registers: Vec<(PmbusCommand, &[u8])> = vec![
-            (PmbusCommand::VoutMode, &[0x17]),
+            (PmbusCommand::VoutMode, &[0x97]),
             // SLINEAR11 96 * 2^-3
             (PmbusCommand::ReadVin, &[0x60, 0xE8]),
             // ULINEAR16 640 * 2^-9
@@ -1708,10 +1823,11 @@ mod tests {
         let clean = [(PmbusCommand::StatusWord, &[0x00, 0x00][..])];
         let mut tps = Tps546::new(telemetry_table(&clean), config());
 
-        let readings = tps.read_telemetry().await;
+        let telemetry = tps.read_telemetry().await;
 
+        assert_eq!(telemetry.status, TelemetryStatus::Ok);
         assert_eq!(
-            readings,
+            telemetry.readings,
             RegulatorReadings {
                 input_voltage: Some(Voltage::from_volts(12.0)),
                 voltage: Some(Voltage::from_volts(1.25)),
@@ -1731,10 +1847,15 @@ mod tests {
         ];
         let mut tps = Tps546::new(telemetry_table(&faulted), config());
 
-        let readings = tps.read_telemetry().await;
+        let telemetry = tps.read_telemetry().await;
 
+        assert!(
+            matches!(telemetry.status, TelemetryStatus::Fault(_)),
+            "{:?}",
+            telemetry.status
+        );
         assert_eq!(tps.i2c.writes_of(PmbusCommand::ClearFaults).len(), 1);
-        assert_eq!(readings.voltage, Some(Voltage::from_volts(1.25)));
+        assert_eq!(telemetry.readings.voltage, Some(Voltage::from_volts(1.25)));
     }
 
     #[tokio::test]
@@ -1854,8 +1975,9 @@ mod tests {
         assert!(flags.contains(pmbus::OnOffConfig::CP | pmbus::OnOffConfig::CMD));
     }
 
-    /// STATUS_WORD with only PGOOD and OFF set, as the chip reports
-    /// it while the output is commanded off and no fault is latched.
+    /// STATUS_WORD with only POWER_GOOD# and OFF set, as the chip
+    /// reports it while the output is commanded off and no fault is
+    /// latched.
     const OFF_STATUS: [u8; 2] = [0x40, 0x08];
 
     #[tokio::test]
@@ -2058,5 +2180,312 @@ mod tests {
             chip.i2c.writes[configured..],
             [vec![PmbusCommand::VoutCommand.as_u8(), low, high]]
         );
+    }
+
+    #[tokio::test]
+    async fn failed_reinit_clears_configured_and_caches_vout_mode_on_success() {
+        let mut tps = Tps546::new(init_table(), config());
+        tps.init().await.expect("initial init");
+        assert!(tps.is_configured());
+        assert_eq!(tps.cached_vout_mode, Some(0x97));
+        // init() reads VOUT_MODE once and caches it before
+        // write_config().
+        let vout_mode_reads = tps
+            .i2c
+            .reads
+            .iter()
+            .filter(|&&cmd| cmd == PmbusCommand::VoutMode.as_u8())
+            .count();
+        assert_eq!(vout_mode_reads, 1);
+
+        // Simulate a failing re-init (missing STATUS_WORD readback).
+        tps.i2c.registers.remove(&PmbusCommand::StatusWord.as_u8());
+        assert!(tps.init().await.is_err());
+        assert!(!tps.is_configured());
+    }
+
+    #[tokio::test]
+    async fn mark_unconfigured_clears_state_and_returns_not_ready() {
+        let (mut driver, tps) = driver_over(init_table());
+        configure(&tps).await;
+        assert!(tps.lock().await.is_configured());
+
+        tps.lock().await.mark_unconfigured();
+        {
+            let chip = tps.lock().await;
+            assert!(!chip.is_configured());
+            assert_eq!(chip.cached_vout_mode, None);
+        }
+
+        assert!(matches!(
+            driver.set_voltage(Voltage::from_volts(1.2)).await,
+            Err(DriverError::NotReady)
+        ));
+    }
+
+    #[tokio::test]
+    async fn init_rejects_absolute_vout_mode() {
+        let mut table = init_table();
+        table
+            .registers
+            .insert(PmbusCommand::VoutMode.as_u8(), vec![0x17]);
+        let mut tps = Tps546::new(table, config());
+
+        let err = tps.init().await.expect_err("absolute mode must fail");
+        assert!(
+            matches!(
+                err.downcast_ref::<Tps546Error>(),
+                Some(Tps546Error::UnsupportedVoutMode(0x17))
+            ),
+            "{err:?}"
+        );
+        assert!(!tps.is_configured());
+    }
+
+    #[tokio::test]
+    async fn write_config_writes_vout_max_and_min_before_vout_command() {
+        let mut tps = Tps546::new(init_table(), config());
+        tps.init().await.expect("init");
+
+        let pos = |cmd: PmbusCommand| {
+            tps.i2c
+                .writes
+                .iter()
+                .position(|w| w[0] == cmd.as_u8())
+                .expect("command written")
+        };
+
+        let max_pos = pos(PmbusCommand::VoutMax);
+        let min_pos = pos(PmbusCommand::VoutMin);
+        let cmd_pos = pos(PmbusCommand::VoutCommand);
+        assert!(max_pos < cmd_pos, "VOUT_MAX must precede VOUT_COMMAND");
+        assert!(min_pos < cmd_pos, "VOUT_MIN must precede VOUT_COMMAND");
+    }
+
+    #[test]
+    fn constraints_quantizes_ramp_rate_and_clamps_turn_on_parts_independently() {
+        let zero_rate = Tps546Config {
+            vout_transition_rate: 0.0,
+            ton_delay: -5,
+            ton_rise: 4,
+            ..config()
+        };
+        let c = zero_rate.constraints();
+        // 0.0 clamps to 1/16 mV/us (62.5 uV/us) and rounds down to
+        // 62 uV/us rather than becoming INSTANT.
+        assert_eq!(c.ramp_rate, RampRate::from_uv_per_us(62));
+        // Negative ton_delay does not shrink ton_rise.
+        assert_eq!(c.turn_on_time, Duration::from_millis(4));
+
+        let high_rate = Tps546Config {
+            vout_transition_rate: 100.0,
+            ton_delay: 2,
+            ton_rise: -10,
+            ..config()
+        };
+        let c_high = high_rate.constraints();
+        // 100.0 clamps to 255/16 mV/us (15937.5 uV/us) and rounds
+        // down to 15937 uV/us.
+        assert_eq!(c_high.ramp_rate, RampRate::from_uv_per_us(15_937));
+        assert_eq!(c_high.turn_on_time, Duration::from_millis(2));
+    }
+
+    #[test]
+    fn ramp_rate_from_mv_per_us_keeps_positive_sub_uv_at_one_uv_per_us() {
+        assert_eq!(
+            RampRate::from_mv_per_us(0.0001),
+            RampRate::from_uv_per_us(1)
+        );
+        assert_eq!(RampRate::from_mv_per_us(0.0), RampRate::INSTANT);
+        assert_eq!(RampRate::from_mv_per_us(-1.0), RampRate::INSTANT);
+    }
+
+    #[tokio::test]
+    async fn disable_preserves_operation_not_accepted_when_unconfigured() {
+        // The chip answers on I2C, but OPERATION reads back ON after
+        // commanding OFF.
+        let (mut driver, _tps) = driver_over(init_table_with_operation(pmbus::Operation::On));
+
+        let err = driver.disable().await;
+
+        assert!(
+            matches!(
+                err,
+                Err(DriverError::Failed(ref e))
+                    if matches!(
+                        e.downcast_ref::<Tps546Error>(),
+                        Some(Tps546Error::OperationNotAccepted { .. })
+                    )
+            ),
+            "expected Failed(OperationNotAccepted), got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn telemetry_single_pass_restores_phase_and_aborts_on_transport_error() {
+        let clean = [(PmbusCommand::StatusWord, &[0x00, 0x00][..])];
+        let mut tps = Tps546::new(telemetry_table(&clean), config());
+
+        let telemetry = tps.read_telemetry().await;
+        assert_eq!(telemetry.status, TelemetryStatus::Ok);
+        assert_eq!(telemetry.readings.power, Some(Power::from_mw(12_500)));
+
+        // VOUT and IOUT are each read once, and power is computed
+        // from them.
+        let vout_reads = tps
+            .i2c
+            .reads
+            .iter()
+            .filter(|&&c| c == PmbusCommand::ReadVout.as_u8())
+            .count();
+        let iout_reads = tps
+            .i2c
+            .reads
+            .iter()
+            .filter(|&&c| c == PmbusCommand::ReadIout.as_u8())
+            .count();
+        assert_eq!(vout_reads, 1);
+        assert_eq!(iout_reads, 1);
+
+        // PHASE is set to 0xFF for ReadIout and restored to
+        // config.phase (0x00).
+        assert_eq!(
+            tps.i2c.writes_of(PmbusCommand::Phase),
+            vec![
+                &[PmbusCommand::Phase.as_u8(), 0xFF][..],
+                &[PmbusCommand::Phase.as_u8(), 0x00][..],
+            ]
+        );
+
+        // An empty RegisterTable causes a transport error on
+        // STATUS_WORD. The pass aborts immediately without
+        // ClearFaults or further reads.
+        let mut unreachable = Tps546::new(RegisterTable::new(&[]), config());
+        let lost = unreachable.read_telemetry().await;
+        assert_eq!(lost.status, TelemetryStatus::Unreachable);
+        assert_eq!(lost.readings, RegulatorReadings::default());
+        assert_eq!(
+            unreachable.i2c.reads,
+            vec![PmbusCommand::StatusWord.as_u8()]
+        );
+        assert!(unreachable.i2c.writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_status_treats_ton_max_fault_as_critical() {
+        let table = RegisterTable::new(&[
+            (PmbusCommand::StatusWord, &[0x00, 0x80]),
+            (
+                PmbusCommand::StatusVout,
+                &[pmbus::StatusVout::TON_MAX_FAULT.bits()],
+            ),
+        ]);
+        let mut tps = Tps546::new(table, config());
+
+        let err = tps
+            .check_status()
+            .await
+            .expect_err("TON_MAX_FAULT must be critical");
+        assert!(
+            matches!(
+                err.downcast_ref::<Tps546Error>(),
+                Some(Tps546Error::FaultDetected(msg)) if msg.contains("failed to start")
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vin_uv_warn_limit_is_written_only_when_some() {
+        let mut tps_none = Tps546::new(init_table(), config());
+        tps_none.init().await.expect("init");
+        assert!(
+            tps_none
+                .i2c
+                .writes_of(PmbusCommand::VinUvWarnLimit)
+                .is_empty()
+        );
+
+        let cfg_some = Tps546Config {
+            vin_uv_warn_limit: Some(Voltage::from_volts(11.0)),
+            ..config()
+        };
+        let mut tps_some = Tps546::new(init_table(), cfg_some);
+        tps_some.init().await.expect("init");
+        assert_eq!(
+            tps_some.i2c.writes_of(PmbusCommand::VinUvWarnLimit).len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn with_address_targets_custom_i2c_address() {
+        let mut tps = Tps546::with_address(init_table(), 0x25, config());
+        tps.init().await.expect("init at custom address");
+        assert!(!tps.i2c.addresses.is_empty());
+        assert!(tps.i2c.addresses.iter().all(|&addr| addr == 0x25));
+    }
+
+    #[tokio::test]
+    async fn dump_configuration_reads_live_vout_command_before_relative_limits() {
+        let table = RegisterTable::new(&[
+            (PmbusCommand::VoutMode, &[0x97]),
+            (PmbusCommand::VinOn, &[0x00, 0x00]),
+            (PmbusCommand::VinOff, &[0x00, 0x00]),
+            (PmbusCommand::VinOvFaultLimit, &[0x00, 0x00]),
+            (PmbusCommand::VinUvWarnLimit, &[0x00, 0x00]),
+            (PmbusCommand::VinOvFaultResponse, &[0x00]),
+            (PmbusCommand::VoutMax, &[0x00, 0x04]),
+            (PmbusCommand::VoutCommand, &[0x80, 0x02]),
+            (PmbusCommand::VoutOvFaultLimit, &[0x80, 0x02]),
+            (PmbusCommand::VoutOvWarnLimit, &[0x52, 0x02]),
+            (PmbusCommand::VoutMarginHigh, &[0x33, 0x02]),
+            (PmbusCommand::VoutMarginLow, &[0xCD, 0x01]),
+            (PmbusCommand::VoutUvWarnLimit, &[0xCD, 0x01]),
+            (PmbusCommand::VoutUvFaultLimit, &[0x80, 0x01]),
+            (PmbusCommand::VoutMin, &[0x00, 0x02]),
+            (PmbusCommand::VoutTransitionRate, &[0x10, 0xE0]),
+            (PmbusCommand::IoutOcWarnLimit, &[0x00, 0x00]),
+            (PmbusCommand::IoutOcFaultLimit, &[0x00, 0x00]),
+            (PmbusCommand::IoutOcFaultResponse, &[0x00]),
+            (PmbusCommand::OtWarnLimit, &[0x00, 0x00]),
+            (PmbusCommand::OtFaultLimit, &[0x00, 0x00]),
+            (PmbusCommand::OtFaultResponse, &[0x00]),
+            (PmbusCommand::ReadVin, &[0x00, 0x00]),
+            (PmbusCommand::ReadVout, &[0x80, 0x02]),
+            (PmbusCommand::ReadIout, &[0x00, 0x00]),
+            (PmbusCommand::ReadTemperature1, &[0x00, 0x00]),
+            (PmbusCommand::TonDelay, &[0x00, 0x00]),
+            (PmbusCommand::TonRise, &[0x00, 0x00]),
+            (PmbusCommand::TonMaxFaultLimit, &[0x00, 0x00]),
+            (PmbusCommand::TonMaxFaultResponse, &[0x00]),
+            (PmbusCommand::ToffDelay, &[0x00, 0x00]),
+            (PmbusCommand::ToffFall, &[0x00, 0x00]),
+            (PmbusCommand::Phase, &[0x00]),
+            (PmbusCommand::StackConfig, &[0x00, 0x00]),
+            (PmbusCommand::SyncConfig, &[0x00]),
+            (PmbusCommand::Interleave, &[0x00, 0x00]),
+            (PmbusCommand::Capability, &[0x00]),
+            (PmbusCommand::Operation, &[0x00]),
+            (PmbusCommand::OnOffConfig, &[0x00]),
+            (PmbusCommand::StatusWord, &[0x00, 0x00]),
+        ]);
+        let mut tps = Tps546::new(table, config());
+
+        tps.dump_configuration().await.expect("dump configuration");
+
+        let vout_cmd_pos = tps
+            .i2c
+            .reads
+            .iter()
+            .position(|&c| c == PmbusCommand::VoutCommand.as_u8())
+            .expect("VOUT_COMMAND read");
+        let ov_fault_pos = tps
+            .i2c
+            .reads
+            .iter()
+            .position(|&c| c == PmbusCommand::VoutOvFaultLimit.as_u8())
+            .expect("VOUT_OV_FAULT_LIMIT read");
+        assert!(vout_cmd_pos < ov_fault_pos);
     }
 }
