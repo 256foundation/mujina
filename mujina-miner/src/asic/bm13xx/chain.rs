@@ -1,9 +1,8 @@
 //! Live runtime model of the chip serial chain, built from a TopologySpec.
 //!
 //! TopologySpec is the static blueprint; Chain is what the miner actively
-//! tracks during a session. It owns the Chip and Domain instances, holds
-//! the serial addresses assigned during enumeration, and carries per-chip
-//! runtime stats that mutate as work flows.
+//! tracks during a session. It owns the Chip and Domain instances and
+//! stores the serial addresses assigned during enumeration.
 //!
 //! Chain order is how chips are wired for serial communication; a
 //! domain groups the chips that share one voltage rail. On every
@@ -11,10 +10,6 @@
 //! positions (the chip reference defines a domain as adjacent
 //! chips), and domain boundary configuration targets the first and
 //! last chip of each run. The model does not enforce contiguity.
-
-use std::time::Instant;
-
-use crate::types::HashRate;
 
 use super::topology::TopologySpec;
 
@@ -46,7 +41,6 @@ impl Chain {
             .map(|i| Chip {
                 address: 0,
                 domain: spec.domain_for(ChipId(i)),
-                stats: ChipStats::default(),
             })
             .collect();
 
@@ -154,8 +148,6 @@ pub struct Chip {
     pub address: u8,
     /// Which voltage domain this chip belongs to
     pub domain: DomainId,
-    /// Runtime statistics
-    pub stats: ChipStats,
 }
 
 /// A voltage domain: a group of chips sharing power rails.
@@ -164,15 +156,6 @@ pub struct Domain {
     pub id: DomainId,
     /// Chips in this domain, ordered by chain position
     pub chips: Vec<ChipId>,
-}
-
-/// Runtime statistics for a single chip.
-#[derive(Debug, Clone, Default)]
-pub struct ChipStats {
-    pub shares_found: u64,
-    pub last_share_time: Option<Instant>,
-    pub estimated_hashrate: HashRate,
-    pub healthy: bool,
 }
 
 /// Type-safe index for chips in the chain.
