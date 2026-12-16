@@ -158,8 +158,10 @@ async fn create_from_usb(device: UsbDeviceInfo, boards: Cursor) -> Result<Backpl
         monitor_task,
     };
 
-    let shutdown = Box::pin(async move {
-        hardware.shutdown().await;
+    let shutdown: super::BoardShutdown = Box::new(move |_reason| {
+        Box::pin(async move {
+            hardware.shutdown().await;
+        })
     });
 
     warn!("emberOne/00 hash threads not yet implemented");

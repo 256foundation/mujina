@@ -15,6 +15,25 @@ use crate::{
 
 pub use attributes::{BoardAttributes, BoardModel};
 
+/// Reason a board is shutting down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownReason {
+    /// Planned shutdown such as daemon exit or board replacement.
+    ///
+    /// Performs full hardware teardown.
+    Graceful,
+
+    /// Unexpected device loss such as USB disconnect.
+    ///
+    /// Cancels background tasks and waits for threads to exit without
+    /// writing to the disconnected device.
+    Disconnected,
+}
+
+/// Callback that shuts down a board when invoked with a
+/// [`ShutdownReason`].
+pub type BoardShutdown = Box<dyn FnOnce(ShutdownReason) -> BoxFuture<'static, ()> + Send>;
+
 /// Returned by board factory functions with everything the backplane
 /// needs to integrate a board into the system.
 pub struct BackplaneConnector {
@@ -29,9 +48,10 @@ pub struct BackplaneConnector {
     /// Hash threads ready to be scheduled.
     pub threads: Vec<Box<dyn HashThread>>,
 
-    /// Shuts down the board when awaited. `None` if the board has
-    /// no shutdown work to do.
-    pub shutdown: Option<BoxFuture<'static, ()>>,
+    /// Shutdown callback for this board, if teardown is required.
+    ///
+    /// `None` when the board has no shutdown work to perform.
+    pub shutdown: Option<BoardShutdown>,
 }
 
 /// Information about a board.
