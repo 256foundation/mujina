@@ -619,6 +619,8 @@ async fn init_power_controller(i2c: BitaxeRawI2c) -> Result<Tps546<BitaxeRawI2c>
         toff_fall: 0,
 
         pin_detect_override: 0xFFFF,
+        // Board hardware does not drive the regulator control pin.
+        obey_control_pin: false,
         power_stage: None,
     };
 
