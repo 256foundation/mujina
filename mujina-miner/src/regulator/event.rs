@@ -22,9 +22,12 @@ pub enum Event {
     /// request is back in force.
     RequestsChanged,
 
-    /// Another consumer moved the set point to this voltage.
+    /// The chip's set point moved to this voltage.
     ///
-    /// The counterpart of the kernel's
+    /// Emitted only when the write to the hardware succeeds, either
+    /// from another consumer's request or from
+    /// [`Regulator::sync`](super::Regulator::sync) once a pending set
+    /// point reaches the chip. The counterpart of the kernel's
     /// `REGULATOR_EVENT_VOLTAGE_CHANGE`.
     VoltageChanged(Voltage),
 

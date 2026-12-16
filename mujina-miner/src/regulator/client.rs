@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::consumer::Consumer;
 use super::error::Error;
+use super::event::Event;
 use crate::systree::Setting;
 use crate::tracing::prelude::*;
 use crate::types::Voltage;
@@ -23,31 +24,66 @@ pub struct ClientRequest {
     limits: RangeInclusive<Voltage>,
     minimum: Setting<Option<Voltage>>,
     maximum: Setting<Option<Voltage>>,
+    /// Bounds last attempted, so `follow` skips a redundant apply if
+    /// `apply_initial` already applied the same values.
+    last_bounds: Option<(Option<Voltage>, Option<Voltage>)>,
+    /// True when the latest apply failed (`Refused` or `Failed`) and
+    /// should be retried on `RequestsChanged` or `Ready`.
+    pending: bool,
 }
 
 impl ClientRequest {
+    /// Applies the settings' current bounds to the regulator.
+    ///
+    /// A board calls this before starting hash threads and before
+    /// spawning [`follow`](Self::follow), so configured bounds are
+    /// already in effect before threads make their first requests.
+    /// If the regulator refuses or fails, [`follow`](Self::follow)
+    /// retries on subsequent [`Event::RequestsChanged`] and
+    /// [`Event::Ready`] events.
+    pub async fn apply_initial(&mut self) {
+        let bounds = (self.minimum.get(), self.maximum.get());
+        self.apply_bounds(bounds).await;
+    }
+
     /// Follows both voltage settings until cancelled.
     ///
     /// A board spawns this as a task of its own for each regulator.
-    /// It first applies the values the settings have, which the
-    /// configuration layers gave them as they attached. When it
-    /// ends, the consumer goes away and the request with it.
+    /// If [`apply_initial`](Self::apply_initial) was not called (or
+    /// the settings changed since), it applies the current values
+    /// first. When an apply fails with `Refused` or `Failed`, it
+    /// retries on [`Event::RequestsChanged`] and [`Event::Ready`].
+    /// When it ends, the consumer goes away and the request with it.
     pub async fn follow(mut self, cancel: CancellationToken) {
         // Subscribe before checking the settings, so a write between
         // the two wakes the loop.
         let mut minimum = self.minimum.subscribe();
         let mut maximum = self.maximum.subscribe();
 
-        loop {
-            // The two settings change as one group, so both new
-            // values are in place by the time either wakes the loop.
-            let bounds = (*minimum.borrow_and_update(), *maximum.borrow_and_update());
-            self.apply(bounds).await;
+        let initial = (*minimum.borrow_and_update(), *maximum.borrow_and_update());
+        if self.last_bounds != Some(initial) {
+            self.apply_bounds(initial).await;
+        }
 
+        loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                Ok(()) = minimum.changed() => {}
-                Ok(()) = maximum.changed() => {}
+                Ok(()) = minimum.changed() => {
+                    // Both settings update together, so both new
+                    // values are in place when either wakes the loop.
+                    let bounds = (*minimum.borrow_and_update(), *maximum.borrow_and_update());
+                    self.apply_bounds(bounds).await;
+                }
+                Ok(()) = maximum.changed() => {
+                    let bounds = (*minimum.borrow_and_update(), *maximum.borrow_and_update());
+                    self.apply_bounds(bounds).await;
+                }
+                event = self.consumer.event() => {
+                    if self.pending && matches!(event, Event::RequestsChanged | Event::Ready) {
+                        let bounds = (*minimum.borrow_and_update(), *maximum.borrow_and_update());
+                        self.apply_bounds(bounds).await;
+                    }
+                }
             }
         }
     }
@@ -63,36 +99,50 @@ impl ClientRequest {
             limits,
             minimum,
             maximum,
+            last_bounds: None,
+            pending: false,
         }
+    }
+
+    async fn apply_bounds(&mut self, bounds: (Option<Voltage>, Option<Voltage>)) {
+        self.last_bounds = Some(bounds);
+        self.pending = !self.apply(bounds).await;
     }
 
     /// Makes the two settings the client's request.
     ///
-    /// The check over the settings asked the regulator before the
-    /// values were stored, but another consumer may have changed
-    /// its request since. The regulator then refuses, the earlier
-    /// request stays, and the settings show values that are not in
-    /// effect. Nothing tries again.
-    async fn apply(&mut self, (minimum, maximum): (Option<Voltage>, Option<Voltage>)) {
+    /// Returns `true` when the request was accepted and applied (or
+    /// recorded while the driver was not ready), or `false` when it
+    /// failed and needs a retry on a later regulator event.
+    async fn apply(&mut self, (minimum, maximum): (Option<Voltage>, Option<Voltage>)) -> bool {
         let result = match requested_range(&self.limits, minimum, maximum) {
             None => self.consumer.clear_voltage().await,
             Some(range) => self.consumer.set_voltage(range).await.map(drop),
         };
 
         match result {
-            Ok(()) => debug!(?minimum, ?maximum, "Client's voltage bounds applied"),
-            Err(refusal @ Error::Refused { .. }) => warn!(
-                ?minimum,
-                ?maximum,
-                %refusal,
-                "A client's voltage bounds are not in effect"
-            ),
-            Err(error) => warn!(
-                ?minimum,
-                ?maximum,
-                %error,
-                "Could not apply a client's voltage bounds"
-            ),
+            Ok(()) => {
+                debug!(?minimum, ?maximum, "Client's voltage bounds applied");
+                true
+            }
+            Err(refusal @ Error::Refused { .. }) => {
+                warn!(
+                    ?minimum,
+                    ?maximum,
+                    %refusal,
+                    "A client's voltage bounds are not in effect"
+                );
+                false
+            }
+            Err(error) => {
+                warn!(
+                    ?minimum,
+                    ?maximum,
+                    %error,
+                    "Could not apply a client's voltage bounds"
+                );
+                false
+            }
         }
     }
 }
@@ -497,5 +547,79 @@ mod tests {
 
         assert!(matches!(refused, Err(WriteError::Refused(..))));
         assert_eq!(attrs.target_max_voltage.get(), Some(mv(1100)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn apply_initial_puts_configured_bounds_in_place_before_threads_start() {
+        let configuration = Configuration::load(Location::Defaults).unwrap();
+        let tree = Tree::new(configuration.clone());
+        let rule: Selector = "/boards/*/regulators/core/target_max_voltage_v"
+            .parse()
+            .unwrap();
+        write(&configuration, &tree, rule, json!(1.15)).unwrap();
+        let (regulator, _chip) = rail();
+
+        let (_attrs, mut request) = attach(&tree, &regulator);
+        request.apply_initial().await;
+
+        // A hash thread starting afterward immediately sees the cap.
+        let mut thread = regulator.consumer("thread");
+        assert_eq!(thread.available(), mv(1000)..=mv(1150));
+        let refused = thread.set_voltage(mv(1200)..=mv(1300)).await;
+        assert!(matches!(refused, Err(Error::Refused { .. })));
+
+        // Spawning follow() afterward keeps the cap intact.
+        let _follower = follow(request);
+        let_the_follower_run().await;
+        assert_eq!(thread.available(), mv(1000)..=mv(1150));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_bound_is_retried_when_other_requests_change() {
+        let configuration = Configuration::load(Location::Defaults).unwrap();
+        let tree = Tree::new(configuration.clone());
+        let (regulator, _chip) = rail();
+        let (_attrs, request) = attach(&tree, &regulator);
+
+        write(&configuration, &tree, bound("max"), json!(1.15)).unwrap();
+        let mut thread = regulator.consumer("thread");
+        thread.set_voltage(mv(1200)..=mv(1300)).await.unwrap();
+        let _follower = follow(request);
+        let_the_follower_run().await;
+
+        // Refused while the thread requires 1.2--1.3 V.
+        assert_eq!(thread.available(), mv(1000)..=mv(1300));
+
+        // When the thread lowers its floor, follow() receives
+        // RequestsChanged and retries the pending client bound.
+        thread.set_voltage(mv(1050)..=mv(1300)).await.unwrap();
+        let_the_follower_run().await;
+
+        assert_eq!(thread.available(), mv(1000)..=mv(1150));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_bound_write_is_retried_when_regulator_becomes_ready() {
+        use crate::regulator::fake::Health;
+
+        let configuration = Configuration::load(Location::Defaults).unwrap();
+        let tree = Tree::new(configuration.clone());
+        let (regulator, chip) = rail();
+        let (_attrs, request) = attach(&tree, &regulator);
+        let _follower = follow(request);
+        let_the_follower_run().await;
+
+        chip.turn(Health::Failing);
+        write(&configuration, &tree, bound("min"), json!(1.2)).unwrap();
+        let_the_follower_run().await;
+        assert_eq!(chip.set_point(), None);
+
+        // When the chip recovers and sync() emits Event::Ready,
+        // follow() retries the pending client minimum.
+        chip.turn(Health::Ready);
+        regulator.sync().await.unwrap();
+        let_the_follower_run().await;
+
+        assert_eq!(chip.set_point(), Some(mv(1200)));
     }
 }
