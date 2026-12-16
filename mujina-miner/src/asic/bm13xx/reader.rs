@@ -63,7 +63,7 @@ pub struct ReaderChannels {
 // chain (128 chips) fits the register channel, and so the nonce
 // channel absorbs a long conversation's worth of nonces at
 // ticket-mask rates.
-const CHANNEL_CAPACITY: usize = 256;
+pub(super) const CHANNEL_CAPACITY: usize = 256;
 
 async fn run<R>(
     mut stream: R,
