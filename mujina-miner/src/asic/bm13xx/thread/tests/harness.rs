@@ -6,16 +6,18 @@ use std::task::{Context, Poll};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use futures::{Sink, stream::Stream};
-use tokio::sync::watch;
+use futures::{Sink, stream, stream::Stream};
+use tokio::sync::{mpsc, watch};
 use tokio::time::Duration;
 
 use super::super::*;
 use crate::asic::bm13xx::chip_config;
 use crate::asic::bm13xx::command::{JobCommand, RegisterCommand};
 use crate::asic::bm13xx::peripherals::ResetLine;
+use crate::asic::bm13xx::response::NonceResponse;
 use crate::regulator::{Constraints, Consumer, Driver, DriverError, RampRate, Regulator};
-use crate::types::Voltage;
+use crate::systree::{Tree, Unconfigured};
+use crate::types::{Difficulty, Voltage};
 
 /// Sink that accepts and discards all commands.
 pub(super) struct NullSink;
@@ -168,9 +170,11 @@ where
         regulator: mock_regulator(flags.clone()),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(());
+    let sys = crate::systree::Tree::new(Arc::new(crate::systree::Unconfigured)).root();
 
     let thread = BM13xxThread::new(
         "test".into(),
+        ThreadAttributes::attach(&sys),
         chip_config::bm1370(),
         TopologySpec::single_domain(1),
         chip_responses,
@@ -253,5 +257,107 @@ impl Sink<JobCommand> for RecordingSink {
 
     fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
         Poll::Ready(Ok(()))
+    }
+}
+
+/// Returns a place for a thread in a tree of its own.
+pub(super) fn thread_cursor() -> Cursor {
+    let root = Tree::new(Arc::new(Unconfigured)).root();
+    root.child("threads").child("0")
+}
+
+/// Returns an actor with a null sink, for a test that calls its
+/// parts without running it.
+pub(super) fn idle_actor(flags: &PeripheralFlags) -> Actor<NullSink> {
+    idle_actor_at(flags, &thread_cursor())
+}
+
+/// Returns such an actor at a place in a tree.
+pub(super) fn idle_actor_at(flags: &PeripheralFlags, sys: &Cursor) -> Actor<NullSink> {
+    let chain = TopologySpec::single_domain(1);
+    idle_actor_with(flags, sys, chip_config::bm1370(), chain)
+}
+
+/// Returns an actor of a chip model on a chain, at a place in a
+/// tree.
+pub(super) fn idle_actor_with(
+    flags: &PeripheralFlags,
+    sys: &Cursor,
+    config: ChipConfig,
+    topology: TopologySpec,
+) -> Actor<NullSink> {
+    let (event_tx, _) = mpsc::channel(1);
+    let (reader, _) = Reader::spawn(stream::pending::<Result<Response, io::Error>>());
+    let peripherals = BoardPeripherals {
+        reset_line: Box::new(MockResetLine(flags.clone())),
+        regulator: mock_regulator(flags.clone()),
+    };
+    Actor::new(
+        ThreadAttributes::attach(sys),
+        config,
+        topology,
+        event_tx,
+        Arc::default(),
+        NullSink,
+        peripherals,
+        reader,
+    )
+}
+
+/// Returns a task whose merkle root the thread computes, so
+/// that it hashes the nonces reported for it.
+pub(super) fn task_with_a_coinbase() -> HashTask {
+    use crate::job_source::test_blocks::block_881423;
+    use crate::job_source::{
+        ExtranonceRange, GeneralPurposeBits, JobTemplate, MerkleRootKind, MerkleRootTemplate,
+        VersionTemplate,
+    };
+
+    let extranonce = block_881423::EXTRANONCE;
+    let version = block_881423::VERSION.to_consensus() as u32 & !0x1fff_e000;
+    let template = Arc::new(JobTemplate {
+        id: "coinbase".into(),
+        prev_blockhash: *block_881423::PREV_BLOCKHASH,
+        version: VersionTemplate::new(
+            bitcoin::block::Version::from_consensus(version as i32),
+            GeneralPurposeBits::full(),
+        )
+        .unwrap(),
+        bits: *block_881423::BITS,
+        share_target: Difficulty::from(1_u64 << 40).to_target(),
+        time: block_881423::TIME,
+        merkle_root: MerkleRootKind::Computed(MerkleRootTemplate {
+            coinbase_prefix: block_881423::coinbase_prefix_bytes().to_vec(),
+            extranonce_prefix: block_881423::extranonce_prefix_bytes().to_vec(),
+            extranonce_range: ExtranonceRange::full(extranonce.width()).unwrap(),
+            coinbase_suffix: block_881423::coinbase_suffix_bytes().to_vec(),
+            merkle_branches: block_881423::MERKLE_BRANCHES.clone(),
+        }),
+    });
+    let (share_tx, _share_rx) = mpsc::channel(1);
+    HashTask {
+        template,
+        extranonce_range: None,
+        extranonce: Some(extranonce),
+        share_target: Difficulty::from(1_u64 << 40).to_target(),
+        ntime: block_881423::TIME,
+        share_tx,
+    }
+}
+
+/// Returns a nonce report for the [`task_with_a_coinbase`] block with
+/// low bits toggled by `flip`.
+///
+/// A BM1362 encodes its chip address in the reported nonce.
+pub(super) fn solution_report(job_id: u8, flip: u32) -> NonceResponse {
+    use crate::job_source::test_blocks::block_881423;
+
+    let rolled = (block_881423::VERSION.to_consensus() as u32 >> 13) as u16;
+    NonceResponse {
+        nonce: (block_881423::NONCE.swap_bytes() ^ flip).swap_bytes(),
+        job_id,
+        version: crate::job_source::GeneralPurposeBits::new(rolled),
+        excess_difficulty: 0,
+        subcore_id: 0,
     }
 }

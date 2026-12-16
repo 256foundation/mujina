@@ -17,27 +17,28 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use futures::{SinkExt, stream::Stream};
+use futures::stream::Stream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{self, Duration, MissedTickBehavior};
 
 use super::chain::Chain;
 use super::chip_config::ChipConfig;
-use super::command::{ChipCommandSink, JobCommand, SinkError};
+use super::command::{ChipCommandSink, SinkError};
 use super::peripherals::BoardPeripherals;
 use super::reader::{Reader, ReaderChannels};
-use super::register::{Log2Difficulty, PllDivider};
+use super::register::PllDivider;
 use super::response::{RegisterResponse, Response};
 use super::topology::TopologySpec;
 use crate::{
     asic::hash_thread::{
         HashTask, HashThread, HashThreadCapabilities, HashThreadEvent, HashThreadStatus,
+        ThreadAttributes,
     },
-    job_source::GeneralPurposeBits,
+    systree::Cursor,
     tracing::prelude::*,
-    types::{Frequency, ShareRate},
+    types::Frequency,
 };
-use work::{ChipJobTracker, task_to_job_full};
+use work::WorkState;
 
 /// BM13xx [`HashThread`] implementation.
 ///
@@ -77,8 +78,13 @@ impl BM13xxThread {
     /// * `peripherals` - Hardware interfaces from board (reset line, regulator, etc.)
     /// * `shutdown_rx` - Shutdown signal from the board; a send or a
     ///   dropped sender requests shutdown
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per thing the board supplies"
+    )]
     pub fn new<R, W>(
         name: String,
+        attrs: ThreadAttributes,
         config: ChipConfig,
         topology: TopologySpec,
         chip_responses: R,
@@ -98,6 +104,7 @@ impl BM13xxThread {
 
         let (reader, channels) = Reader::spawn(chip_responses);
         let actor = Actor::new(
+            attrs,
             config,
             topology,
             event_tx,
@@ -246,21 +253,14 @@ struct Actor<W> {
     /// the serial stream.
     _reader: Reader,
 
-    /// ASIC ticket mask difficulty.
-    asic_difficulty: Log2Difficulty,
+    /// The thread's own place in the tree.
+    sys: Cursor,
+
+    /// Work, job tracking, and per-chip telemetry state.
+    work: WorkState,
 
     /// Whether lazy chain initialization has run.
     chain_initialized: bool,
-
-    /// Version-rolling mask currently programmed into the chips'
-    /// `MidstateConfig` register.
-    version_mask: GeneralPurposeBits,
-
-    /// The task currently being hashed.
-    current_task: Option<HashTask>,
-
-    /// Tasks sent to the chip, by chip job id.
-    chip_jobs: ChipJobTracker,
 }
 
 impl<W> Actor<W>
@@ -268,7 +268,12 @@ where
     W: ChipCommandSink + Unpin,
     SinkError<W>: std::error::Error + Send + Sync + 'static,
 {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal actor constructor taking each thread dependency"
+    )]
     pub(super) fn new(
+        attrs: ThreadAttributes,
         config: ChipConfig,
         topology: TopologySpec,
         event_tx: mpsc::Sender<HashThreadEvent>,
@@ -277,24 +282,21 @@ where
         peripherals: BoardPeripherals,
         reader: Reader,
     ) -> Self {
-        // ASIC ticket mask difficulty: ~1 nonce/sec at nameplate rate
-        let asic_difficulty = Log2Difficulty::from_difficulty(
-            ShareRate::per_second(1.0).to_difficulty(config.nameplate),
-        );
+        let chain = Chain::from_topology(&topology);
+        let sys = attrs.cursor().clone();
+        let work = WorkState::new(&config, chain.chip_count(), &sys);
 
         Self {
             config,
-            chain: Chain::from_topology(&topology),
+            chain,
             event_tx,
             status,
             chip_commands,
             peripherals,
             _reader: reader,
-            asic_difficulty,
+            sys,
+            work,
             chain_initialized: false,
-            version_mask: GeneralPurposeBits::full(),
-            current_task: None,
-            chip_jobs: ChipJobTracker::new(),
         }
     }
 
@@ -322,6 +324,9 @@ where
 
         let mut ntime_ticker = time::interval(Duration::from_secs(1));
         ntime_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        let mut telemetry_ticker = time::interval(Duration::from_secs(5));
+        telemetry_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
@@ -367,7 +372,8 @@ where
                         ThreadCommand::GoIdle { response_tx } => {
                             debug!("Going idle");
 
-                            let old_task = self.current_task.take();
+                            let old_task = self.work.current_task.take();
+                            self.work.chip_jobs.clear();
                             self.set_active(false);
                             response_tx.send(Ok(old_task)).ok();
                         }
@@ -384,22 +390,23 @@ where
                 }
 
                 // Replies to register conversations; nothing asks
-                // yet, so log and discard
+                // yet, so record core register reports and discard
                 response = register_responses.recv() => {
                     let Some(response) = response else {
                         warn!("Chip response stream ended");
                         break;
                     };
-                    trace!(
-                        chip_address = %format!("0x{:02x}", response.chip_address),
-                        register = ?response.register,
-                        "Register read response"
-                    );
+                    self.take_register_response(response);
                 }
 
                 // ntime rolling timer (roll forward every second)
-                _ = ntime_ticker.tick(), if self.current_task.is_some() => {
+                _ = ntime_ticker.tick(), if self.work.current_task.is_some() => {
                     self.roll_ntime().await;
+                }
+
+                // Publish per-chip counts and hashrates to the tree
+                _ = telemetry_ticker.tick() => {
+                    self.publish_chips();
                 }
             }
         }
@@ -423,9 +430,7 @@ where
 
     /// Declares the thread's expected hashrate to the scheduler.
     async fn configure(&mut self) {
-        // Nameplate rate for one chip; a rough stand-in for a real
-        // frequency-derived estimate.
-        let expected = self.config.nameplate;
+        let expected = self.config.nameplate * self.chain.chip_count();
         if self
             .event_tx
             .send(HashThreadEvent::ExpectedHashRate(expected))
@@ -450,7 +455,7 @@ where
         register_responses: &mut mpsc::Receiver<RegisterResponse>,
     ) -> ControlFlow<()> {
         let verb = if replace { "Replacing" } else { "Updating" };
-        if let Some(ref old) = self.current_task {
+        if let Some(ref old) = self.work.current_task {
             debug!(
                 old_job = %old.template.id,
                 new_job = %new_task.template.id,
@@ -484,40 +489,15 @@ where
         if replace {
             // Clear old jobs so shares from the replaced task are
             // ignored.
-            self.chip_jobs.clear();
+            self.work.chip_jobs.clear();
         }
 
-        if let Err(e) = self
-            .update_version_mask(new_task.template.version.gp_bits_mask())
-            .await
-        {
-            error!(error = %e, "Failed to update chip version mask");
+        if let Err(e) = self.send_job(&new_task).await {
+            error!(error = %e, "Failed to send job to chip");
             response_tx.send(Err(e)).ok();
             return ControlFlow::Continue(());
         }
-
-        // Send the task's first job; the ntime roller sends the rest
-        let chip_job_id = self.chip_jobs.insert(new_task.clone());
-        let old_task = self.current_task.replace(new_task.clone());
-        match task_to_job_full(&new_task, chip_job_id) {
-            Ok(job_data) => {
-                if let Err(e) = self.chip_commands.send(JobCommand::JobFull(job_data)).await {
-                    error!(error = ?e, "Failed to send first JobFull to chip");
-                    let err = anyhow!("failed to send job to chip: {e:?}");
-                    response_tx.send(Err(err)).ok();
-                    return ControlFlow::Continue(());
-                } else if replace {
-                    debug!("Sent first job to chip (old work invalidated)");
-                } else {
-                    debug!("Sent first job to chip");
-                }
-            }
-            Err(e) => {
-                error!(error = %e, "Failed to convert task to JobFull");
-                response_tx.send(Err(e)).ok();
-                return ControlFlow::Continue(());
-            }
-        }
+        let old_task = self.work.current_task.replace(new_task);
 
         self.set_active(true);
         response_tx.send(Ok(old_task)).ok();
