@@ -5,10 +5,11 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::watch;
 
-use super::attribute::{Attribute, AttributeValue, Report};
+use super::attribute::{Attribute, AttributeValue, Report, SettingValue};
 use super::guard::{ReadGuard, WriteGuard};
+use super::member::{Claim, Marker, MemberStatus};
 use super::path::Path;
-use super::render::render_json;
+use super::setting::{Check, Setting, SettingCell};
 use super::tree::Tree;
 
 /// Handle to a path inside a tree.
@@ -36,6 +37,46 @@ impl Cursor {
         }
     }
 
+    /// Returns a cursor on a named collection, and marks it as one.
+    ///
+    /// The collection then renders as an empty object while it has
+    /// no member, where a child with nothing under it does not
+    /// render at all.
+    pub fn collection(&self, name: &str) -> Self {
+        let collection = self.child(name);
+        self.tree
+            .attach(collection.path.clone(), Arc::new(Marker::Collection));
+        collection
+    }
+
+    /// Claims a member's place in the collection under this cursor.
+    ///
+    /// Returns a cursor on the member and the claim. The member's
+    /// status attaches with the claim and reads present. The member
+    /// lives until the claim drops. Whatever an earlier claim left
+    /// under the name leaves the tree first.
+    pub fn member(&self, name: &str) -> (Self, Claim) {
+        let member = self.child(name);
+        let marker: Arc<dyn Attribute> = Arc::new(Marker::Member);
+
+        let (sender, _) = watch::channel(MemberStatus::Present);
+        let sender = Arc::new(sender);
+        self.tree.claim(
+            &member.path,
+            marker.clone(),
+            member.path.child("status"),
+            sender.clone(),
+        );
+
+        let claim = Claim::new(
+            Arc::clone(&self.tree),
+            member.clone(),
+            marker,
+            Report::new(sender),
+        );
+        (member, claim)
+    }
+
     /// Attaches an attribute for the caller to report and returns its
     /// handle.
     ///
@@ -53,6 +94,29 @@ impl Cursor {
         Report::new(sender)
     }
 
+    /// Attaches an attribute a client sets and returns its handle.
+    ///
+    /// The setting resolves from the layers as it is created, so the
+    /// component's first read already sees the configured value and
+    /// nothing has to wait for a second pass. A value no layer
+    /// supplies keeps the default given here.
+    pub fn setting<T: SettingValue>(&self, name: &str, default: T) -> Setting<T> {
+        self.attach_setting(name, default, None)
+    }
+
+    /// Attaches a setting that rejects the values a validator refuses.
+    ///
+    /// The validator runs on each value that tries to enter, whatever
+    /// layer it came from, which is what MIP-0001 UR6 asks for.
+    pub fn setting_checked<T: SettingValue>(
+        &self,
+        name: &str,
+        default: T,
+        check: impl Fn(&T) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Setting<T> {
+        self.attach_setting(name, default, Some(SettingCell::checking(check)))
+    }
+
     /// Returns the subtree under this cursor as JSON.
     ///
     /// Returns `None` when no attribute lies at or under this path,
@@ -61,7 +125,7 @@ impl Cursor {
     /// Acquires the tree's read lock, so a render never returns a
     /// torn document.
     pub fn render_json(&self) -> Option<Value> {
-        render_json(self.read().attributes(), &self.path)
+        self.tree.render(&self.path)
     }
 
     /// Opens the tree for reading.
@@ -89,6 +153,19 @@ impl Cursor {
 
     pub(super) fn new(tree: Arc<Tree>, path: Path) -> Self {
         Self { tree, path }
+    }
+
+    fn attach_setting<T: SettingValue>(
+        &self,
+        name: &str,
+        default: T,
+        check: Option<Check<T>>,
+    ) -> Setting<T> {
+        let path = self.path.child(&with_unit(name, T::UNIT));
+        let cell = Arc::new(SettingCell::new(default, check));
+
+        self.tree.attach_setting(path, cell.clone());
+        Setting::new(cell)
     }
 }
 

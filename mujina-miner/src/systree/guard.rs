@@ -5,14 +5,14 @@ use std::sync::Arc;
 use parking_lot::{RwLockReadGuard, RwLockWriteGuard};
 
 use super::attribute::{Attribute, AttributeValue, Report};
-use super::tree::{AttributeMap, Tree};
+use super::tree::{AttributeMap, Contents, Tree};
 
 /// Guard that keeps the tree locked for writing.
 ///
 /// All values written through one guard become visible together.
 /// Subscribers are notified after the guard releases the tree.
 pub struct WriteGuard<'a> {
-    tree: Option<RwLockWriteGuard<'a, AttributeMap>>,
+    tree: Option<RwLockWriteGuard<'a, Contents>>,
     changed: Vec<Arc<dyn Attribute>>,
 }
 
@@ -22,7 +22,7 @@ pub struct WriteGuard<'a> {
 /// time. Multiple readers can lock the tree at once, so one render
 /// never waits for another.
 pub struct ReadGuard<'a> {
-    tree: RwLockReadGuard<'a, AttributeMap>,
+    tree: RwLockReadGuard<'a, Contents>,
 }
 
 impl<'a> WriteGuard<'a> {
@@ -77,6 +77,6 @@ impl ReadGuard<'_> {
 
     /// Returns a reference to the tree's attribute map.
     pub(super) fn attributes(&self) -> &AttributeMap {
-        &self.tree
+        &self.tree.attributes
     }
 }

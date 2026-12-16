@@ -3,14 +3,18 @@
 use std::sync::Arc;
 
 use serde_json::Value;
+use thiserror::Error;
 use tokio::sync::watch;
 use tokio_stream::wrappers::WatchStream;
 
+use super::resolver::Origin;
+
 /// A handle to a single value reported by a component.
 ///
-/// Cloning the handle produces another handle to the same attribute. The tree
-/// retains its own handle, so a component may drop its handle without
-/// closing the attribute for subscribers.
+/// Cloning the handle produces another handle to the same attribute.
+/// The tree retains its own handle for as long as the member the
+/// attribute belongs to lives, so a component may drop its handle
+/// without closing the attribute for subscribers.
 ///
 /// `Report` provides no `set` method. Writes go through a write guard
 /// obtained from a cursor.
@@ -46,6 +50,61 @@ pub trait AttributeValue: Clone + PartialEq + Send + Sync + 'static {
     fn to_json(&self) -> Value;
 }
 
+/// Requirements for a value a client or a config file may set.
+///
+/// A setting arrives as JSON, from a config file, an environment
+/// variable, or an API write, so it reads back from the same form
+/// [`AttributeValue::to_json`] writes, in the unit the name gives.
+pub trait SettingValue: AttributeValue + Sized {
+    /// Reads the value from the JSON form a client writes.
+    fn from_json(value: &Value) -> Result<Self, ValueError>;
+}
+
+/// Error returned when an attribute rejects a value.
+#[derive(Debug, Error)]
+pub enum ValueError {
+    #[error("expected {0}")]
+    WrongType(&'static str),
+
+    #[error("{0}")]
+    Rejected(String),
+
+    #[error("the daemon reports this value, so a client cannot set it")]
+    Reported,
+
+    #[error("this is a collection of members, not a value")]
+    Collection,
+
+    #[error("this is a member of a collection, not a value")]
+    Member,
+}
+
+/// Kind of value an attribute stores, or the branch it marks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttributeKind {
+    /// Value that the daemon measures or computes and clients read.
+    Reported,
+
+    /// Value that clients set and the daemon obeys.
+    Setting,
+
+    /// Marker for a collection branch, with no value.
+    Collection,
+
+    /// Marker for a member branch in a collection, with no value.
+    ///
+    /// Represents the claim a component owns on that member.
+    Member,
+}
+
+impl AttributeKind {
+    /// Reports whether the entry marks a branch rather than storing a
+    /// value.
+    pub(super) fn is_branch(self) -> bool {
+        matches!(self, Self::Collection | Self::Member)
+    }
+}
+
 /// An attribute with its value type erased.
 ///
 /// The tree stores all attributes under this trait, so one map can
@@ -59,6 +118,37 @@ pub(super) trait Attribute: Send + Sync {
     /// The caller needs no knowledge of the value's type, which
     /// lets one piece of code render a subtree of mixed types.
     fn to_json(&self) -> Value;
+
+    /// Returns which kind of value the attribute stores.
+    ///
+    /// Resolution reads this to find the settings, rather than
+    /// being told which paths are settings.
+    fn kind(&self) -> AttributeKind;
+
+    /// Returns the layer the current value came from, for a setting.
+    fn origin(&self) -> Option<Origin>;
+
+    /// Stores a value that arrived as JSON, from a layer or a client.
+    ///
+    /// Validates before storing, so a rejected value never enters the
+    /// tree. Returns whether the value changed, which tells the write
+    /// guard whether subscribers are owed a wakeup. A reported
+    /// attribute rejects every call.
+    fn store_json(&self, value: &Value, origin: Origin) -> Result<bool, ValueError>;
+
+    /// Checks a value that arrived as JSON, and stores nothing.
+    ///
+    /// Answers as [`store_json`](Self::store_json) would for the
+    /// same value, so a caller can ask every attribute a rule names
+    /// before it writes to any of them.
+    fn check_json(&self, value: &Value) -> Result<(), ValueError>;
+
+    /// Returns a setting to its compiled default.
+    ///
+    /// Called when no layer supplies the path any longer, which is
+    /// what makes a delete of a saved entry uncover the default
+    /// beneath it. Returns whether the value changed.
+    fn reset(&self) -> bool;
 }
 
 impl<T: AttributeValue> Report<T> {
@@ -108,18 +198,7 @@ impl<T: AttributeValue> Report<T> {
     /// wakeup. The write guard aggregates those attributes and
     /// notifies their subscribers after releasing the tree.
     pub(super) fn store(&self, value: T) -> Option<Arc<dyn Attribute>> {
-        let mut changed = false;
-        self.value.send_if_modified(|current| {
-            if *current != value {
-                *current = value;
-                changed = true;
-            }
-            // Value is stored regardless. Returning false suppresses
-            // the immediate wakeup; the write guard emits it after
-            // releasing the tree.
-            false
-        });
-        changed.then(|| self.erased())
+        store_quietly(&self.value, value).then(|| self.erased())
     }
 }
 
@@ -139,4 +218,49 @@ impl<T: AttributeValue> Attribute for watch::Sender<T> {
     fn to_json(&self) -> Value {
         self.borrow().to_json()
     }
+
+    fn kind(&self) -> AttributeKind {
+        AttributeKind::Reported
+    }
+
+    fn origin(&self) -> Option<Origin> {
+        None
+    }
+
+    fn store_json(&self, _value: &Value, _origin: Origin) -> Result<bool, ValueError> {
+        Err(ValueError::Reported)
+    }
+
+    fn check_json(&self, _value: &Value) -> Result<(), ValueError> {
+        Err(ValueError::Reported)
+    }
+
+    fn reset(&self) -> bool {
+        false
+    }
+}
+
+/// Stores a value in a watch channel without waking its subscribers.
+///
+/// Returns whether the value changed, so a caller can wake them once
+/// the group of writes it belongs to has finished.
+pub(super) fn store_quietly<T: PartialEq>(channel: &watch::Sender<T>, value: T) -> bool {
+    let mut changed = false;
+    channel.send_if_modified(|current| {
+        if *current != value {
+            *current = value;
+            changed = true;
+        }
+        // Value is stored regardless. Returning false suppresses
+        // the immediate wakeup; the write guard emits it after
+        // releasing the tree.
+        //
+        // tokio documents false as a promise that the value is
+        // unmodified. It leaves the channel's version unchanged and
+        // wakes nobody, which is the intent here. `notify` advances
+        // the version afterward. A receiver that borrows in between
+        // reads the new value before the notification arrives.
+        false
+    });
+    changed
 }

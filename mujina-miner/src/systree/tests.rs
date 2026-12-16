@@ -1,9 +1,12 @@
 //! Tests for the tree, its cursors, and its guards.
 
+use std::fmt;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio_stream::StreamExt;
 
@@ -11,12 +14,12 @@ use super::*;
 
 /// Returns a cursor on the root of an empty tree.
 fn root() -> Cursor {
-    Tree::new().root()
+    Tree::new(Arc::new(Unconfigured)).root()
 }
 
 /// A test type with a unit, simulating quantity types a board
 /// reports.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 struct Volts(f64);
 
 impl AttributeValue for Volts {
@@ -24,6 +27,21 @@ impl AttributeValue for Volts {
 
     fn to_json(&self) -> Value {
         json!(self.0)
+    }
+}
+
+impl SettingValue for Volts {
+    fn from_json(value: &Value) -> Result<Self, ValueError> {
+        match value.as_f64() {
+            Some(volts) => Ok(Self(volts)),
+            None => Err(ValueError::WrongType("a voltage in volts")),
+        }
+    }
+}
+
+impl fmt::Display for Volts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.3} V", self.0)
     }
 }
 
@@ -192,7 +210,7 @@ fn a_missing_node_and_a_null_value_stay_apart() {
     );
     assert_eq!(root.child("boards").child("gone").render_json(), None);
     assert_eq!(
-        Tree::new().root().render_json(),
+        Tree::new(Arc::new(Unconfigured)).root().render_json(),
         None,
         "empty tree returns None"
     );
@@ -319,4 +337,654 @@ fn a_group_of_writes_waits_for_a_reader() {
 
     rail.join().expect("the writer finished");
     assert_eq!((voltage.get(), current.get()), (1_150_000, 15_000));
+}
+
+/// A resolver answering from a list of entries a test can change.
+struct Layers {
+    entries: Mutex<Vec<(Selector, Value)>>,
+
+    /// Runs once, inside the next resolve.
+    interruption: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Layers {
+    /// Returns layers containing one entry.
+    fn holding(selector: &str, value: Value) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(vec![(rule(selector), value)]),
+            interruption: Mutex::new(None),
+        })
+    }
+
+    /// Returns empty layers.
+    fn holding_nothing() -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(Vec::new()),
+            interruption: Mutex::new(None),
+        })
+    }
+
+    /// Replaces all entries with one.
+    fn hold(&self, selector: &str, value: Value) {
+        *self.entries.lock() = vec![(rule(selector), value)];
+    }
+
+    /// Drops all entries.
+    fn clear(&self) {
+        self.entries.lock().clear();
+    }
+
+    /// Runs a closure inside the next resolve, after its answer is
+    /// taken and before it returns.
+    fn interrupt_next_resolve(&self, interruption: impl FnOnce() + Send + 'static) {
+        *self.interruption.lock() = Some(Box::new(interruption));
+    }
+}
+
+impl Resolver for Layers {
+    fn resolve(&self, path: &Path) -> Option<(Value, Origin)> {
+        let answer = self
+            .entries
+            .lock()
+            .iter()
+            .find(|(selector, _)| selector.matches(path))
+            .map(|(_, value)| (value.clone(), Origin::Admin));
+
+        let interruption = self.interruption.lock().take();
+        if let Some(interruption) = interruption {
+            interruption();
+        }
+
+        answer
+    }
+
+    fn keeps_member(&self, member: &Path) -> bool {
+        let opening = Selector::exactly(member);
+        self.entries
+            .lock()
+            .iter()
+            .any(|(selector, _)| selector.starts_with(&opening))
+    }
+}
+
+/// Returns a tree over the given layers.
+fn tree_over(resolver: Arc<dyn Resolver>) -> Arc<Tree> {
+    Tree::new(resolver)
+}
+
+/// Parses a path that must be valid.
+fn path(pointer: &str) -> Path {
+    pointer.parse().expect("valid pointer")
+}
+
+/// Parses a selector that must be valid.
+fn rule(pointer: &str) -> Selector {
+    pointer.parse().expect("valid pointer")
+}
+
+#[test]
+fn a_setting_no_layer_supplies_keeps_its_default() {
+    let target = root().setting("target_voltage", Some(Volts(1.15)));
+
+    assert_eq!(target.get(), Some(Volts(1.15)));
+    assert_eq!(target.origin(), Origin::Builtin);
+}
+
+#[test]
+fn a_setting_resolves_as_it_is_created() {
+    let tree = tree_over(Layers::holding("/boards/*/target_voltage_v", json!(1.25)));
+
+    let target = tree
+        .root()
+        .child("boards")
+        .child("x")
+        .setting("target_voltage", None::<Volts>);
+
+    assert_eq!(target.get(), Some(Volts(1.25)));
+    assert_eq!(target.origin(), Origin::Admin);
+}
+
+#[test]
+fn a_configured_value_the_attribute_rejects_leaves_the_default() {
+    let tree = tree_over(Layers::holding("/target_voltage_v", json!(9.0)));
+
+    let target = tree.root().setting_checked(
+        "target_voltage",
+        Some(Volts(1.15)),
+        within(Volts(0.0)..=Volts(2.0)),
+    );
+
+    assert_eq!(target.get(), Some(Volts(1.15)));
+    assert_eq!(target.origin(), Origin::Builtin);
+}
+
+#[test]
+fn a_layer_change_during_an_attach_still_reaches_the_setting() {
+    let layers = Layers::holding("/target_voltage_v", json!(1.2));
+    let tree = tree_over(layers.clone());
+    let reload = Arc::new(Mutex::new(None));
+    layers.interrupt_next_resolve({
+        let (layers, tree, reload) = (layers.clone(), tree.clone(), reload.clone());
+        move || {
+            layers.hold("/target_voltage_v", json!(1.3));
+            *reload.lock() = Some(thread::spawn(move || tree.resolve_all()));
+            // Long enough for the reload to finish if the attach did
+            // not block it.
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let target = tree.root().setting("target_voltage", None::<Volts>);
+    let reload = reload.lock().take().expect("the attach resolved");
+    reload.join().expect("the reload finished");
+
+    assert_eq!(target.get(), Some(Volts(1.3)));
+}
+
+#[test]
+fn a_layer_change_reaches_the_setting_and_wakes_its_subscriber() {
+    let layers = Layers::holding_nothing();
+    let tree = tree_over(layers.clone());
+    let target = tree.root().setting("target_voltage", None::<Volts>);
+    let watcher = target.subscribe();
+
+    layers.hold("/target_voltage_v", json!(1.3));
+    tree.resolve_matching(&[rule("/target_voltage_v")]);
+
+    assert_eq!(target.get(), Some(Volts(1.3)));
+    assert_eq!(target.origin(), Origin::Admin);
+    assert!(watcher.has_changed().expect("the attribute is alive"));
+}
+
+#[test]
+fn a_layer_change_leaves_alone_what_its_selectors_do_not_name() {
+    let layers = Layers::holding_nothing();
+    let tree = tree_over(layers.clone());
+    let boards = tree.root().child("boards");
+    let named = boards.child("x").setting("target_voltage", None::<Volts>);
+    let other = boards.child("y").setting("target_voltage", None::<Volts>);
+
+    layers.hold("/boards/*/target_voltage_v", json!(1.3));
+    tree.resolve_matching(&[rule("/boards/x/target_voltage_v"), rule("/fans/*/rpm")]);
+
+    assert_eq!(named.get(), Some(Volts(1.3)));
+    assert_eq!(other.get(), None);
+}
+
+#[test]
+fn a_client_cannot_write_a_value_the_daemon_reports() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    tree.root().report("asic_temperature", Some(61.5));
+
+    let refused = tree.check(&rule("/asic_temperature"), &json!(20.0));
+
+    assert!(matches!(
+        refused,
+        Err(WriteError::Refused(_, ValueError::Reported))
+    ));
+}
+
+#[test]
+fn a_write_to_no_attribute_is_an_error_rather_than_a_new_attribute() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+
+    let refused = tree.check(&rule("/boards/x/target_voltage_v"), &json!(1.2));
+
+    assert!(matches!(refused, Err(WriteError::NoSuchAttribute(_))));
+    assert_eq!(tree.render(&Path::root()), None);
+}
+
+#[test]
+fn a_write_to_a_branch_is_refused_as_a_branch() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    tree.root()
+        .child("boards")
+        .child("x")
+        .setting("target_voltage", None::<Volts>);
+
+    let branch = tree.check(&rule("/boards/x"), &json!(5));
+    let nothing = tree.check(&rule("/boards/y"), &json!(5));
+
+    assert!(
+        matches!(&branch, Err(WriteError::Branch(at)) if *at == path("/boards/x")),
+        "{branch:?}"
+    );
+    assert!(
+        matches!(nothing, Err(WriteError::NoSuchAttribute(_))),
+        "{nothing:?}"
+    );
+}
+
+#[test]
+fn a_rule_that_matches_a_branch_is_refused_and_one_that_matches_nothing_waits() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    tree.root()
+        .child("boards")
+        .child("x")
+        .child("regulators")
+        .child("core")
+        .setting("target_voltage", None::<Volts>);
+
+    let branch = tree.check(&rule("/boards/*/regulators"), &json!(5));
+    let waiting = tree.check(&rule("/racks/*/regulators"), &json!(5));
+
+    assert!(
+        matches!(&branch, Err(WriteError::Branch(at)) if *at == path("/boards/x/regulators")),
+        "{branch:?}"
+    );
+    assert!(waiting.is_ok(), "{waiting:?}");
+}
+
+#[test]
+fn an_attribute_rejects_a_value_outside_its_range() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    tree.root().setting_checked(
+        "target_voltage",
+        Some(Volts(1.15)),
+        within(Volts(1.0)..=Volts(1.4)),
+    );
+
+    let refused = tree.check(&rule("/target_voltage_v"), &json!(2.0));
+
+    assert!(matches!(
+        refused,
+        Err(WriteError::Refused(_, ValueError::Rejected(_)))
+    ));
+}
+
+#[test]
+fn a_setting_that_cannot_be_unset_rejects_a_value_outside_its_range() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    tree.root().setting_checked(
+        "target_voltage",
+        Volts(1.15),
+        in_range(Volts(1.0)..=Volts(1.4)),
+    );
+
+    let refused = tree.check(&rule("/target_voltage_v"), &json!(2.0));
+    let taken = tree.check(&rule("/target_voltage_v"), &json!(1.2));
+
+    assert!(matches!(
+        refused,
+        Err(WriteError::Refused(_, ValueError::Rejected(_)))
+    ));
+    assert!(taken.is_ok(), "{taken:?}");
+}
+
+#[test]
+fn an_attribute_rejects_a_value_of_the_wrong_type() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    tree.root().setting("target_voltage", Some(Volts(1.15)));
+
+    let refused = tree.check(&rule("/target_voltage_v"), &json!("high"));
+
+    assert!(matches!(
+        refused,
+        Err(WriteError::Refused(_, ValueError::WrongType(_)))
+    ));
+}
+
+#[test]
+fn a_document_splits_into_the_values_it_was_rendered_from() {
+    let root = root();
+    let board = root.child("boards").child("x");
+    board.report("model", "Bitaxe Gamma".to_string());
+    board.report("asic_temperature", None::<f64>);
+    board.child("threads").child("0").report("hashes", 1_200u64);
+    let document = board.render_json().expect("a board");
+
+    assert_eq!(
+        leaves(&document, board.path()),
+        vec![
+            (path("/boards/x/asic_temperature"), Value::Null),
+            (path("/boards/x/model"), json!("Bitaxe Gamma")),
+            (path("/boards/x/threads/0/hashes"), json!(1_200)),
+        ]
+    );
+}
+
+#[test]
+fn an_empty_mapping_in_a_document_names_nothing() {
+    let document = json!({"threads": {}, "fans": {"0": {}}});
+
+    assert_eq!(leaves(&document, &path("/boards/x")), vec![]);
+    assert_eq!(leaves(&json!({}), &Path::root()), vec![]);
+}
+
+#[test]
+fn an_unset_setting_is_a_value_a_client_can_ask_for() {
+    let layers = Layers::holding_nothing();
+    let tree = tree_over(layers.clone());
+    let target = tree.root().setting_checked(
+        "target_voltage",
+        Some(Volts(1.15)),
+        within(Volts(1.0)..=Volts(1.4)),
+    );
+
+    tree.check(&rule("/target_voltage_v"), &Value::Null)
+        .expect("null means the daemon decides");
+    layers.hold("/target_voltage_v", Value::Null);
+    tree.resolve_all();
+
+    assert_eq!(target.get(), None);
+}
+
+#[test]
+fn a_setting_no_layer_supplies_any_longer_returns_to_its_default() {
+    let layers = Layers::holding("/target_voltage_v", json!(1.3));
+    let tree = tree_over(layers.clone());
+    let target = tree.root().setting("target_voltage", Some(Volts(1.15)));
+
+    layers.clear();
+    tree.resolve_all();
+
+    assert_eq!(target.get(), Some(Volts(1.15)));
+    assert_eq!(target.origin(), Origin::Builtin);
+}
+
+#[test]
+fn a_layer_value_the_attribute_rejects_returns_it_to_its_default() {
+    let layers = Layers::holding("/target_voltage_v", json!(1.3));
+    let tree = tree_over(layers.clone());
+    let target = tree.root().setting_checked(
+        "target_voltage",
+        Some(Volts(1.15)),
+        within(Volts(1.0)..=Volts(1.4)),
+    );
+    let watcher = target.subscribe();
+
+    layers.hold("/target_voltage_v", json!(9.0));
+    tree.resolve_all();
+
+    assert_eq!(target.get(), Some(Volts(1.15)));
+    assert_eq!(target.origin(), Origin::Builtin);
+    assert!(watcher.has_changed().expect("the attribute is alive"));
+}
+
+#[test]
+fn only_settings_report_where_their_value_came_from() {
+    let tree = tree_over(Layers::holding("/boards/x/target_voltage_v", json!(1.25)));
+    let board = tree.root().child("boards").child("x");
+    board.report("asic_temperature", Some(61.5));
+    board.setting("target_voltage", None::<Volts>);
+
+    assert_eq!(
+        tree.render_with_origins(&path("/boards/x")),
+        Some((
+            json!({"asic_temperature": 61.5, "target_voltage_v": 1.25}),
+            json!({"/boards/x/target_voltage_v": "admin"})
+        ))
+    );
+    assert_eq!(tree.render_with_origins(&path("/boards/gone")), None);
+}
+
+#[test]
+fn a_rule_reads_each_value_it_matches_with_the_origin_of_each_setting() {
+    let tree = tree_over(Layers::holding("/boards/x/target_voltage_v", json!(1.25)));
+    let boards = tree.root().child("boards");
+    boards.child("x").setting("target_voltage", None::<Volts>);
+    boards
+        .child("y")
+        .report("target_voltage", Some(Volts(1.15)));
+
+    assert_eq!(
+        tree.render_matching_with_origins(&rule("/boards/*/target_voltage_v")),
+        (
+            json!({"/boards/x/target_voltage_v": 1.25, "/boards/y/target_voltage_v": 1.15}),
+            json!({"/boards/x/target_voltage_v": "admin"})
+        )
+    );
+}
+
+#[test]
+fn a_rule_is_checked_against_each_attribute_it_names() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    let boards = tree.root().child("boards");
+    let narrow = within(Volts(1.0)..=Volts(1.2));
+    let wide = within(Volts(1.0)..=Volts(1.4));
+    boards
+        .child("x")
+        .setting_checked("target_voltage", None, narrow);
+    boards
+        .child("y")
+        .setting_checked("target_voltage", None, wide);
+    boards.child("y").report("voltage", Some(Volts(1.15)));
+
+    let taken = tree.check(&rule("/boards/*/target_voltage_v"), &json!(1.1));
+    let refused = tree.check(&rule("/boards/*/target_voltage_v"), &json!(1.3));
+    let reported = tree.check(&rule("/boards/*/voltage_v"), &json!(1.1));
+    let waiting = tree.check(&rule("/boards/*/fans/*/target_duty_percent"), &json!(40));
+
+    assert!(taken.is_ok());
+    assert!(
+        matches!(refused, Err(WriteError::Refused(at, ValueError::Rejected(_))) if at == path("/boards/x/target_voltage_v"))
+    );
+    assert!(matches!(
+        reported,
+        Err(WriteError::Refused(_, ValueError::Reported))
+    ));
+    assert!(waiting.is_ok(), "a rule may wait for what it names");
+    assert_eq!(
+        tree.render_matching(&rule("/boards/*/target_voltage_v")),
+        json!({"/boards/x/target_voltage_v": null, "/boards/y/target_voltage_v": null}),
+        "a check stores nothing"
+    );
+}
+
+#[test]
+fn a_collection_renders_while_it_has_no_member() {
+    let root = root();
+    let boards = root.collection("boards");
+
+    assert_eq!(root.render_json(), Some(json!({"boards": {}})));
+    assert_eq!(boards.render_json(), Some(json!({})));
+    assert_eq!(boards.child("gone").render_json(), None);
+
+    boards
+        .child("x")
+        .report("model", "Bitaxe Gamma".to_string());
+
+    assert_eq!(
+        root.render_json(),
+        Some(json!({"boards": {"x": {"model": "Bitaxe Gamma"}}}))
+    );
+    assert_eq!(
+        boards.render_json(),
+        Some(json!({"x": {"model": "Bitaxe Gamma"}}))
+    );
+}
+
+#[test]
+fn a_collection_is_not_a_value_a_client_can_write() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    tree.root().collection("boards");
+
+    let refused = tree.check(&rule("/boards"), &json!(5));
+
+    assert!(matches!(
+        refused,
+        Err(WriteError::Refused(_, ValueError::Collection))
+    ));
+}
+
+#[test]
+fn a_member_of_a_collection_crosses_nothing() {
+    let root = root();
+    let boards = root.collection("boards");
+    boards
+        .child("x")
+        .report("model", "Bitaxe Gamma".to_string());
+    let attributes = root.read();
+
+    assert!(!tree::crosses(
+        attributes.attributes(),
+        &path("/boards/y/model")
+    ));
+}
+
+#[test]
+fn a_selector_names_attributes_of_one_kind_at_a_time() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    let core = tree.root().child("regulators").child("core");
+    core.report("voltage", Some(Volts(1.15)));
+    core.setting("target_voltage", None::<Volts>);
+
+    let names = |pointer: &str, kind| tree.names(&rule(pointer), kind);
+
+    assert!(names(
+        "/regulators/*/target_voltage_v",
+        AttributeKind::Setting
+    ));
+    assert!(!names("/regulators/*/voltage_v", AttributeKind::Setting));
+    assert!(names("/regulators/*/voltage_v", AttributeKind::Reported));
+    assert!(!names("/regulators/*/current_a", AttributeKind::Reported));
+}
+
+/// Claims a board under a collection with a model, a voltage report,
+/// a setting, and a thread hashrate report.
+fn claim_board(boards: &Cursor, key: &str) -> Claim {
+    let (board, mut claim) = boards.member(key);
+    let model = board.report("model", "Bitaxe Gamma".to_string());
+    claim.keep(&model);
+    board.report("voltage", Some(Volts(1.15)));
+    board.setting("target_voltage", None::<Volts>);
+    board
+        .child("threads")
+        .child("0")
+        .report("hashes_per_s", 1_000u64);
+    claim
+}
+
+#[test]
+fn a_member_released_with_no_entry_leaves_nothing() {
+    let tree = tree_over(Layers::holding_nothing());
+    let boards = tree.root().collection("boards");
+    let claim = claim_board(&boards, "x");
+
+    drop(claim);
+
+    assert_eq!(boards.render_json(), Some(json!({})));
+}
+
+#[test]
+fn a_member_an_entry_includes_stays_with_its_settings_and_status() {
+    let tree = tree_over(Layers::holding("/boards/x/target_voltage_v", json!(1.2)));
+    let boards = tree.root().collection("boards");
+    let claim = claim_board(&boards, "x");
+
+    drop(claim);
+
+    assert_eq!(
+        boards.render_json(),
+        Some(json!({
+            "x": {"model": "Bitaxe Gamma", "status": "absent", "target_voltage_v": 1.2}
+        }))
+    );
+}
+
+#[test]
+fn a_rule_for_each_member_keeps_none() {
+    let tree = tree_over(Layers::holding("/boards/*/target_voltage_v", json!(1.2)));
+    let boards = tree.root().collection("boards");
+    let claim = claim_board(&boards, "x");
+
+    drop(claim);
+
+    assert_eq!(boards.render_json(), Some(json!({})));
+}
+
+#[test]
+fn a_kept_member_goes_when_its_last_entry_does() {
+    let layers = Layers::holding("/boards/x/target_voltage_v", json!(1.2));
+    let tree = tree_over(layers.clone());
+    let boards = tree.root().collection("boards");
+    drop(claim_board(&boards, "x"));
+
+    layers.clear();
+    tree.resolve_all();
+
+    assert_eq!(boards.render_json(), Some(json!({})));
+}
+
+#[test]
+fn a_kept_member_stays_while_an_entry_still_includes_it() {
+    let layers = Layers::holding("/boards/x/target_voltage_v", json!(1.2));
+    let tree = tree_over(layers.clone());
+    let boards = tree.root().collection("boards");
+    drop(claim_board(&boards, "x"));
+
+    layers.hold("/boards/x/target_voltage_v", json!(1.3));
+    tree.resolve_all();
+
+    assert_eq!(
+        boards.child("x").child("target_voltage_v").render_json(),
+        Some(json!(1.3))
+    );
+}
+
+#[test]
+fn a_stale_claim_leaves_the_new_member_alone() {
+    let tree = tree_over(Layers::holding_nothing());
+    let boards = tree.root().collection("boards");
+    let old = claim_board(&boards, "x");
+    let new = claim_board(&boards, "x");
+
+    drop(old);
+
+    assert_eq!(
+        boards.child("x").child("status").render_json(),
+        Some(json!("present"))
+    );
+    assert_eq!(
+        boards.child("x").child("voltage_v").render_json(),
+        Some(json!(1.15))
+    );
+    drop(new);
+    assert_eq!(boards.render_json(), Some(json!({})));
+}
+
+#[test]
+fn a_new_claim_clears_what_a_kept_member_left() {
+    let tree = tree_over(Layers::holding("/boards/x/target_voltage_v", json!(1.2)));
+    let boards = tree.root().collection("boards");
+    drop(claim_board(&boards, "x"));
+
+    let (board, _claim) = boards.member("x");
+    let target = board.setting("target_voltage", None::<Volts>);
+
+    assert_eq!(target.get(), Some(Volts(1.2)));
+    assert_eq!(
+        boards.render_json(),
+        Some(json!({"x": {"status": "present", "target_voltage_v": 1.2}}))
+    );
+}
+
+#[test]
+fn a_released_member_drops_its_attributes() {
+    let tree = tree_over(Layers::holding_nothing());
+    let boards = tree.root().collection("boards");
+    let (board, claim) = boards.member("x");
+    let voltage = board.report("voltage", Some(Volts(1.15)));
+    let watcher = voltage.subscribe();
+    drop(voltage);
+
+    drop(claim);
+
+    assert!(
+        watcher.has_changed().is_err(),
+        "the tree kept an attribute of a member it removed"
+    );
+}
+
+#[test]
+fn a_member_is_not_a_value_a_client_can_write() {
+    let tree = Tree::new(Arc::new(Unconfigured));
+    let (_board, _claim) = tree.root().collection("boards").member("x");
+
+    let refused = tree.check(&rule("/boards/x"), &json!(5));
+
+    assert!(matches!(
+        refused,
+        Err(WriteError::Refused(_, ValueError::Member))
+    ));
 }
