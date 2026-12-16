@@ -1004,7 +1004,7 @@ The registers this document covers:
 | 0x00     | CHIP_ID              | Chip model identifier and assigned address        |
 | 0x08     | PLL_DIVIDER          | Hash clock frequency control (PLL dividers)       |
 | 0x0C     | CHIP_NONCE_OFFSET    | Explicit per-chip sweep start                     |
-| 0x10     | HASH_COUNTING_NUMBER | Nonce sweep length (deadline in crystal ticks)    |
+| 0x10     | HASH_COUNTING_NUMBER | Nonce sweep length (deadline, 80 ns units)        |
 | 0x14     | TICKET_MASK          | Difficulty threshold for nonce reporting          |
 | 0x18     | MISC_CONTROL         | Nonce reporting enables (open core)               |
 | 0x28     | UART_BAUD            | UART baud rate selection                          |
@@ -1111,11 +1111,12 @@ Sets the length of each core's nonce sweep. A core sweeps nonces for the
 current batch of rolled versions (one version per sub-core) until the
 count runs out; the chip then rolls the next batch of versions and the
 core re-sweeps the same nonce window. The count is not a nonce count.
-The register counts ticks of the 25 MHz reference crystal, a deadline
-rather than a quota, so the correct value depends on the hash frequency.
-Each core advances two nonce candidates per hash clock, so a register
-value of N ticks sweeps 2 x N x (f / 25 MHz) nonces at hash frequency f.
-Zero halts hashing entirely.
+The register counts in units of two periods of the 25 MHz reference
+crystal, 80 ns each. The count is a deadline rather than a quota, so the
+correct value depends on the hash frequency. A core advances one nonce
+candidate per hash clock, so a register value of N sweeps
+2 x N x (f / 25 MHz) nonces at hash frequency f.[^deadlineunit] Zero
+halts hashing entirely.
 
 The count bounds the sweep on every model; the models differ only in
 where the sweep starts. The BM1362 and BM1366 derive the starting point
@@ -2216,23 +2217,45 @@ smaller than the core's slice leaves the rest of the slice permanently
 unswept; a larger window wraps and duplicates work within each batch.
 Correct distribution needs a window that just spans the slice.
 
-ESP-Miner computes the register value for full nonce coverage[^pr420]
-(since ported to NerdQAxePlus[^pr546]):
+For full nonce coverage, compute the per-core slice from the number of
+chip slots in the nonce space, then convert that slice to register
+units (following ESP-Miner[^pr420] and NerdQAxePlus[^pr546] for the
+core rounding and clock conversion):
 
 ```text
 cores_up = next_power_of_two(cores_per_chip)
-chips_up = next_power_of_two(chain_length)
-slice    = 2^32 / cores_up / chips_up
+slice    = 2^32 / cores_up / slots
 hcn      = slice * (25 / freq_mhz) * 0.5
 ```
 
-Per-model core and sub-core counts are in [The Parallel Hierarchy].
+The slot count depends on how the chain divides the nonce space among
+chips:
+
+- **Single chip** (`slots = 1`): one chip owns the full 32-bit nonce
+    space (`slice = 2^32 / cores_up`, or 2^25 on a 128-core BM1370).
+- **BM1362 or BM1366 chain at address interval I** (`slots = 256 / I`):
+    the chip loads its 8-bit address into bits 24-17, so consecutive
+    chips start I x 2^17 apart regardless of chain length (see [The
+    Address in the Sweep Counter]). At the factory interval I = 2,
+    `slots = 128` and `slice = 2^18` on both the 12-chip EmberOne00 and
+    the 126-chip S19j Pro.
+- **BM1370 chain with even CHIP_NONCE_OFFSET** (`slots = chain_length`):
+    per-chip offsets divide the 25-bit per-core space evenly across the
+    chain rather than into power-of-two buckets (see [0x0C -
+    CHIP_NONCE_OFFSET]). On the 65-chip S21 Pro at 600 MHz, `slots = 65`
+    gives `slice = 2^25 / 65 = 516,222` and full coverage at
+    `hcn = 10,754`.
+
+The factor 0.5 converts crystal periods to register units. A core takes
+one hash clock for each nonce of its slice, and the register counts two
+crystal periods at a time. Per-model core and sub-core counts are in
+[The Parallel Hierarchy].
 
 Three rules govern the formula's use:
 
 1. **Round down.** Rounding up spills the sweep into the neighboring
-    slice, while rounding down leaves only a sub-tick sliver unswept
-    (one crystal tick spans a couple dozen nonce iterations at 600 MHz).
+    slice, while rounding down leaves only a sub-unit sliver unswept
+    (one register unit spans about fifty nonce iterations at 600 MHz).
 2. **Subtract a guard.** The sweep overruns its deadline (below).
 3. **Recompute on every frequency change.** The value is correct only
     for the hash frequency it was computed at. Slower cores need a
@@ -2253,8 +2276,8 @@ inside the megahertz arithmetic can push the value one high, and
 computing from a requested frequency that the PLL ends up exceeding
 recreates exactly the overshoot the floor avoids.
 
-The sweep overruns its deadline by about 130 crystal ticks on every
-batch, constant in ticks across clocks.[^overrun] A 200-tick guard
+The sweep overruns its deadline by about 130 register units on each
+batch, constant in units across clocks.[^overrun] A 200-unit guard
 covers the overrun with margin, negligible against a single chip's
 window and under 4% of a chain-sized window.
 
@@ -2561,14 +2584,27 @@ work above.
 [^pr546]: https://github.com/shufps/ESP-Miner-NerdQAxePlus/pull/546
 [^overrun]: Measured on a single BM1370 at 525 and 262.5 MHz; the BM1362
     is unmeasured. Window-edge fits across four deadlines and two clocks
-    put the overrun at 109-132 ticks, constant in ticks while halving in
-    nonces with the clock. The wrap experiment (see [The Parallel
-    Hierarchy]) agrees, its wrapped fraction and its deepest wrapped
-    value giving 127 and 131 ticks; the wrapped values fall uniformly
-    over the overrun, so the overrun is constant batch to batch. The
-    NerdQAxePlus duplicate rates[^pr546] fit the same decomposition, a
-    frequency term matching their solver's PLL quantization error plus a
-    fixed ~96 ticks.
+    put the overrun at 109-132 register units, constant in units while
+    halving in nonces with the clock. The wrap experiment (see [The
+    Parallel Hierarchy]) agrees, its wrapped fraction and its deepest
+    wrapped value giving 127 and 131 units; the wrapped values fall
+    uniformly over the overrun, so the overrun is constant batch to
+    batch. The NerdQAxePlus duplicate rates[^pr546] fit the same
+    decomposition, a frequency term matching their solver's PLL
+    quantization error plus a fixed ~96 units.
+[^deadlineunit]: The unit is measured by the version epoch on the
+    EmberOne00's twelve BM1362s, each run hashing one job for 30 s. At
+    525 MHz a deadline of 6041 gave an epoch of 4.01 s, and at
+    318.75 MHz a deadline of 10080 gave 6.67 s. At 80 ns per unit, 8192
+    batches give 3.96 s and 6.61 s before the per-batch overrun (twice
+    what single 40 ns ticks would give, and within 1.3% of the
+    measurements); the 50-64 ms excess matches an overrun of about
+    80-100 units per batch, in line with [^overrun]. In the same batches
+    the sweep counter reached the top of its 18-bit window, so a batch
+    sweeps 2^18 candidates in about 2^18 hash clocks. The factory
+    deadlines and the wrap thresholds also fit single 40 ns ticks with
+    two candidates per clock. Rated hashrates, at one hash per clock per
+    sub-core, agree with the measurement.
 [^rollrate]: NerdQAxePlus once drove the register as a "version rolling
     frequency" targeting a 25 kHz roll rate; its value (about 7,864)
     comes within 0.04% of the S21 Pro factory default (7,861).
@@ -2634,6 +2670,7 @@ work above.
 [Set Chip Address]: #set-chip-address-cmd0
 [Single-Chip Initialization]: #single-chip-initialization-eg-bitaxe
 [Sources]: #sources
+[The Address in the Sweep Counter]: #the-address-in-the-sweep-counter
 [The Parallel Hierarchy]: #the-parallel-hierarchy
 [The Search Space]: #the-search-space
 [The Serial Chain]: #the-serial-chain
