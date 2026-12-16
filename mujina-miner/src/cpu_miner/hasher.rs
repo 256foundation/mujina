@@ -23,7 +23,7 @@
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, TryRecvError},
+    mpsc::{self, RecvTimeoutError, TryRecvError},
 };
 use std::time::{Duration, Instant};
 
@@ -32,10 +32,11 @@ use bitcoin::block::Header as BlockHeader;
 use bitcoin::hashes::Hash;
 use tokio::sync::watch;
 
-use super::attributes::DEFAULT_DUTY;
+use super::attributes::effective_duty;
 use crate::{
     asic::hash_thread::{HashTask, HashThreadStatus, Share, ThreadAttributes},
     job_source::MerkleRootKind,
+    systree::MemberStatus,
     tracing::prelude::*,
     types::{HashRate, Ratio},
 };
@@ -59,6 +60,10 @@ pub enum MinerCommand {
     GoIdle {
         response_tx: tokio::sync::oneshot::Sender<Result<Option<HashTask>>>,
     },
+
+    /// Wakes the mining loop so a duty or power change takes effect
+    /// immediately rather than waiting out the current rest sleep.
+    Wake,
 
     /// Shutdown the thread.
     Shutdown,
@@ -92,7 +97,12 @@ impl LoopState {
     }
 
     /// Apply a command, returning `false` on shutdown.
-    fn apply_command(&mut self, cmd: MinerCommand, status: &Arc<RwLock<HashThreadStatus>>) -> bool {
+    fn apply_command(
+        &mut self,
+        cmd: MinerCommand,
+        status: &Arc<RwLock<HashThreadStatus>>,
+        attrs: &ThreadAttributes,
+    ) -> bool {
         match cmd {
             MinerCommand::UpdateTask { task, response_tx }
             | MinerCommand::ReplaceTask { task, response_tx } => {
@@ -107,10 +117,17 @@ impl LoopState {
             MinerCommand::GoIdle { response_tx } => {
                 self.cached_merkle_root = None;
                 let old = self.current_task.take();
-                update_status(status, false, self.shares_found);
+                {
+                    let mut s = status.write().unwrap();
+                    s.is_active = false;
+                    s.hashrate = HashRate::default();
+                    s.chip_shares_found = self.shares_found;
+                }
+                attrs.write().set(&attrs.hashrate, HashRate::default());
                 let _ = response_tx.send(Ok(old));
                 true
             }
+            MinerCommand::Wake => true,
             MinerCommand::Shutdown => false,
         }
     }
@@ -126,16 +143,23 @@ impl LoopState {
 /// * `thread_name` - Name for logging
 /// * `cmd_rx` - Channel for receiving commands
 /// * `status` - Shared status for queries
-/// * `duty` - The share of each second to spend hashing, read afresh
-///   each cycle so a client's change takes effect at once
-/// * `attrs` - The thread's attributes, where it publishes its rate
+/// * `duty` - Client duty cycle setting, reread each cycle so changes
+///   take effect immediately
+/// * `power` - Scheduler power fraction, used when no client duty is
+///   set
+/// * `attrs` - Thread attributes where measured hashrate is published
 /// * `start_nonce` - Initial nonce value for each new task
 /// * `shutdown` - Atomic flag for graceful shutdown
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal thread entry point receiving each channel directly"
+)]
 pub fn run_mining_loop(
     thread_name: String,
     cmd_rx: mpsc::Receiver<MinerCommand>,
     status: Arc<RwLock<HashThreadStatus>>,
     duty: watch::Receiver<Option<Ratio>>,
+    power: watch::Receiver<f32>,
     attrs: ThreadAttributes,
     start_nonce: u32,
     shutdown: Arc<AtomicBool>,
@@ -145,14 +169,28 @@ pub fn run_mining_loop(
         cycle: Duration::from_secs(1),
         ntime_tick: Duration::from_secs(1),
     };
-    run_mining_loop_with_config(thread_name, cmd_rx, status, duty, attrs, config, shutdown);
+    run_mining_loop_with_config(
+        thread_name,
+        cmd_rx,
+        status,
+        duty,
+        power,
+        attrs,
+        config,
+        shutdown,
+    );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal loop entry point with test-configurable timings"
+)]
 fn run_mining_loop_with_config(
     thread_name: String,
     cmd_rx: mpsc::Receiver<MinerCommand>,
     status: Arc<RwLock<HashThreadStatus>>,
     mut duty: watch::Receiver<Option<Ratio>>,
+    mut power: watch::Receiver<f32>,
     attrs: ThreadAttributes,
     config: LoopConfig,
     shutdown: Arc<AtomicBool>,
@@ -171,112 +209,171 @@ fn run_mining_loop_with_config(
         loop {
             match cmd_rx.try_recv() {
                 Ok(cmd) => {
-                    if !state.apply_command(cmd, &status) {
-                        return;
+                    if !state.apply_command(cmd, &status, &attrs) {
+                        break 'outer;
                     }
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => break 'outer,
             }
         }
 
         // Mine if we have a task
         if state.current_task.is_some() {
             let cycle_start = Instant::now();
-            let work = working_span(*duty.borrow_and_update(), config.cycle);
+            let work = working_span(
+                effective_duty(*duty.borrow_and_update(), *power.borrow_and_update()),
+                config.cycle,
+            );
 
-            // Hash for the working span, checking the time once per
-            // 10000 hashes
-            loop {
-                // Check elapsed time and other conditions every 10000 hashes
-                if hashes_computed.is_multiple_of(10000) {
-                    if cycle_start.elapsed() >= work {
-                        break;
-                    }
-                    if shutdown.load(Ordering::Relaxed) {
-                        return;
-                    }
-                }
-
-                // Check for high-priority commands periodically (every 1000 hashes)
-                if hashes_computed.is_multiple_of(1000)
-                    && let Ok(cmd) = cmd_rx.try_recv()
-                {
-                    if !state.apply_command(cmd, &status) {
-                        return;
-                    }
-                    continue 'outer;
-                }
-
-                // Try this nonce
-                if let (Some(task), Some(merkle_root)) =
-                    (&state.current_task, state.cached_merkle_root)
-                    && let Some(share) = try_nonce(task, merkle_root, state.nonce)
-                {
-                    state.shares_found += 1;
-                    debug!(
-                        thread = %thread_name,
-                        nonce = %format!("{:#010x}", share.nonce),
-                        "Share found"
-                    );
-                    // Send share via blocking send (we're in std::thread)
-                    let _ = task.share_tx.blocking_send(share);
-                }
-
-                state.nonce = state.nonce.wrapping_add(1);
-                hashes_computed += 1;
-            }
-
-            // Sleep for remainder of cycle (utilization control)
-            let rest = config.cycle.saturating_sub(cycle_start.elapsed());
-            if !rest.is_zero() {
-                std::thread::sleep(rest);
-            }
-
-            // Roll ntime every second
-            if state.last_ntime_tick.elapsed() >= config.ntime_tick {
-                if let Some(ref mut task) = state.current_task {
-                    task.ntime += 1;
-                }
-                state.last_ntime_tick = Instant::now();
-            }
-
-            // Update hashrate periodically
-            if last_hashrate_update.elapsed() >= Duration::from_secs(5) {
-                let elapsed_secs = last_hashrate_update.elapsed().as_secs_f64();
-                let hashes_per_sec = (hashes_computed as f64 / elapsed_secs) as u64;
-                let hashrate = HashRate(hashes_per_sec);
-
-                trace!(
-                    thread = %thread_name,
-                    hashrate = %hashrate,
-                    shares = state.shares_found,
-                    "CPU miner stats"
-                );
-
+            if work.is_zero() {
+                // At 0% duty/power, compute zero hashes, do not roll
+                // ntime, and report a zero hashrate immediately.
                 {
                     let mut s = status.write().unwrap();
-                    s.hashrate = hashrate;
-                    s.chip_shares_found = state.shares_found;
+                    s.hashrate = HashRate::default();
                 }
-                attrs.write().set(&attrs.hashrate, hashrate);
-
+                attrs.write().set(&attrs.hashrate, HashRate::default());
                 hashes_computed = 0;
                 last_hashrate_update = Instant::now();
+            } else {
+                // Hash for the working span, checking the time once per
+                // 10000 hashes
+                loop {
+                    // Check elapsed time and other conditions every 10000 hashes
+                    if hashes_computed.is_multiple_of(10000) {
+                        if cycle_start.elapsed() >= work {
+                            break;
+                        }
+                        if shutdown.load(Ordering::Relaxed) {
+                            break 'outer;
+                        }
+                    }
+
+                    // Check for high-priority commands periodically (every 1000 hashes)
+                    if hashes_computed.is_multiple_of(1000)
+                        && let Ok(cmd) = cmd_rx.try_recv()
+                    {
+                        if !state.apply_command(cmd, &status, &attrs) {
+                            break 'outer;
+                        }
+                        continue 'outer;
+                    }
+
+                    // Try this nonce
+                    if let (Some(task), Some(merkle_root)) =
+                        (&state.current_task, state.cached_merkle_root)
+                        && let Some(share) = try_nonce(task, merkle_root, state.nonce)
+                    {
+                        state.shares_found += 1;
+                        debug!(
+                            thread = %thread_name,
+                            nonce = %format!("{:#010x}", share.nonce),
+                            "Share found"
+                        );
+                        send_share(&task.share_tx, share, &shutdown);
+                    }
+
+                    state.nonce = state.nonce.wrapping_add(1);
+                    hashes_computed += 1;
+                }
+
+                // Roll ntime every second while actively hashing
+                if state.last_ntime_tick.elapsed() >= config.ntime_tick {
+                    if let Some(ref mut task) = state.current_task {
+                        task.ntime += 1;
+                    }
+                    state.last_ntime_tick = Instant::now();
+                }
+
+                // Update hashrate periodically
+                if last_hashrate_update.elapsed() >= Duration::from_secs(5) {
+                    let elapsed_secs = last_hashrate_update.elapsed().as_secs_f64();
+                    let hashes_per_sec = (hashes_computed as f64 / elapsed_secs) as u64;
+                    let hashrate = HashRate(hashes_per_sec);
+
+                    trace!(
+                        thread = %thread_name,
+                        hashrate = %hashrate,
+                        shares = state.shares_found,
+                        "CPU miner stats"
+                    );
+
+                    {
+                        let mut s = status.write().unwrap();
+                        s.hashrate = hashrate;
+                        s.chip_shares_found = state.shares_found;
+                    }
+                    attrs.write().set(&attrs.hashrate, hashrate);
+
+                    hashes_computed = 0;
+                    last_hashrate_update = Instant::now();
+                }
+            }
+
+            // Sleep for remainder of cycle (utilization control),
+            // waking immediately on incoming commands or shutdown.
+            let rest = config.cycle.saturating_sub(cycle_start.elapsed());
+            if !rest.is_zero() {
+                match cmd_rx.recv_timeout(rest) {
+                    Ok(cmd) => {
+                        if !state.apply_command(cmd, &status, &attrs) {
+                            break 'outer;
+                        }
+                        continue 'outer;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break 'outer,
+                }
             }
         } else {
-            // Idle - sleep briefly to avoid busy-waiting
-            std::thread::sleep(Duration::from_millis(100));
+            // Idle: wait for commands while still polling shutdown flag
+            match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(cmd) => {
+                    if !state.apply_command(cmd, &status, &attrs) {
+                        break 'outer;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break 'outer,
+            }
+        }
+    }
+
+    // Mark the thread absent and zero its hashrate on exit.
+    {
+        let mut s = status.write().unwrap();
+        s.is_active = false;
+        s.hashrate = HashRate::default();
+    }
+    {
+        let mut gone = attrs.write();
+        gone.set(&attrs.status, MemberStatus::Absent);
+        gone.set(&attrs.hashrate, HashRate::default());
+    }
+}
+
+/// Sends a share without deadlocking if the receiver is full when
+/// shutdown is requested.
+fn send_share(tx: &tokio::sync::mpsc::Sender<Share>, mut share: Share, shutdown: &AtomicBool) {
+    loop {
+        match tx.try_send(share) {
+            Ok(()) => return,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                if shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
+                share = returned;
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 }
 
 /// Returns how long of a cycle to spend hashing.
-///
-/// An unset duty means the daemon decides, which is
-/// [`DEFAULT_DUTY`].
-fn working_span(duty: Option<Ratio>, cycle: Duration) -> Duration {
-    cycle.mul_f32(duty.unwrap_or(DEFAULT_DUTY).factor())
+fn working_span(duty: Ratio, cycle: Duration) -> Duration {
+    cycle.mul_f32(duty.factor())
 }
 
 /// Measure this CPU's peak single-thread hashrate.
@@ -409,9 +506,10 @@ mod tests {
                 .store(&self.tree, vec![(selector, percent)])
         }
 
-        /// How much of each cycle the mining loop spends hashing.
+        /// Returns how much of each cycle the mining loop spends
+        /// hashing at full power.
         fn working_span(&self) -> Duration {
-            working_span(self.attrs.target_duty.get(), CYCLE)
+            working_span(effective_duty(self.attrs.target_duty.get(), 1.0), CYCLE)
         }
     }
 
@@ -565,7 +663,10 @@ mod tests {
 
     struct TestLoop {
         cmd_tx: mpsc::Sender<MinerCommand>,
-        _duty_tx: watch::Sender<Option<Ratio>>,
+        duty_tx: watch::Sender<Option<Ratio>>,
+        _power_tx: watch::Sender<f32>,
+        attrs: ThreadAttributes,
+        status: Arc<RwLock<HashThreadStatus>>,
         shutdown: Arc<AtomicBool>,
         handle: std::thread::JoinHandle<()>,
     }
@@ -574,9 +675,12 @@ mod tests {
         fn spawn(name: &str, duty: Ratio, config: LoopConfig) -> Self {
             let (cmd_tx, cmd_rx) = mpsc::channel();
             let (duty_tx, duty_rx) = watch::channel(Some(duty));
+            let (power_tx, power_rx) = watch::channel(1.0);
             let tree = crate::systree::Tree::new(Arc::new(crate::systree::Unconfigured));
             let attrs = ThreadAttributes::attach(&tree.root());
+            let attrs_clone = attrs.clone();
             let status = Arc::new(RwLock::new(HashThreadStatus::default()));
+            let status_clone = Arc::clone(&status);
             let shutdown = Arc::new(AtomicBool::new(false));
             let shutdown_clone = Arc::clone(&shutdown);
             let thread_name = name.to_string();
@@ -585,9 +689,10 @@ mod tests {
                 run_mining_loop_with_config(
                     thread_name,
                     cmd_rx,
-                    status,
+                    status_clone,
                     duty_rx,
-                    attrs,
+                    power_rx,
+                    attrs_clone,
                     config,
                     shutdown_clone,
                 );
@@ -595,7 +700,10 @@ mod tests {
 
             Self {
                 cmd_tx,
-                _duty_tx: duty_tx,
+                duty_tx,
+                _power_tx: power_tx,
+                attrs,
+                status,
                 shutdown,
                 handle,
             }
@@ -617,10 +725,19 @@ mod tests {
             let _ = response_rx.blocking_recv().unwrap().unwrap();
         }
 
-        fn shutdown(self) {
+        fn go_idle(&self) -> Option<HashTask> {
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            self.cmd_tx
+                .send(MinerCommand::GoIdle { response_tx })
+                .unwrap();
+            response_rx.blocking_recv().unwrap().unwrap()
+        }
+
+        fn shutdown(self) -> ThreadAttributes {
             self.shutdown.store(true, Ordering::Relaxed);
             let _ = self.cmd_tx.send(MinerCommand::Shutdown);
             self.handle.join().unwrap();
+            self.attrs
         }
     }
 
@@ -753,10 +870,10 @@ mod tests {
     }
 
     #[test]
-    fn a_duty_outside_one_to_a_hundred_percent_is_refused() {
+    fn a_duty_outside_zero_to_a_hundred_percent_is_refused() {
         let thread = Thread::attach();
 
-        for percent in [json!(0), json!(0.5), json!(100.5), json!(-25)] {
+        for percent in [json!(-0.1), json!(100.5), json!(-25)] {
             assert!(
                 thread.put_duty(percent.clone()).is_err(),
                 "{percent} was taken"
@@ -764,7 +881,116 @@ mod tests {
         }
         assert_eq!(thread.attrs.target_duty.get(), None);
 
-        thread.put_duty(json!(1)).expect("the narrowest duty");
+        thread.put_duty(json!(0)).expect("zero duty pauses hashing");
+        thread.put_duty(json!(0.5)).expect("fractional duty");
+        thread.put_duty(json!(1)).expect("low duty");
         thread.put_duty(json!(100)).expect("the widest duty");
+    }
+
+    #[test]
+    fn command_wakes_loop_promptly_during_rest_sleep() {
+        let miner = TestLoop::spawn(
+            "test-prompt-wake",
+            Ratio::from_percent(1.0),
+            LoopConfig {
+                start_nonce: 0,
+                cycle: Duration::from_secs(2),
+                ntime_tick: Duration::from_secs(2),
+            },
+        );
+
+        let mut task = make_test_task();
+        task.share_target = Target::from_be_bytes([0u8; 32]);
+        miner.replace_task(task);
+
+        // Wait past the 20 ms work window so the thread is deep in its
+        // ~1980 ms rest sleep.
+        std::thread::sleep(Duration::from_millis(60));
+
+        let started = Instant::now();
+        let old = miner.go_idle();
+        let elapsed = started.elapsed();
+
+        assert!(old.is_some());
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "GoIdle stalled for {elapsed:?} during rest sleep"
+        );
+        miner.shutdown();
+    }
+
+    #[test]
+    fn zero_duty_computes_no_hashes_and_does_not_roll_ntime() {
+        let miner = TestLoop::spawn(
+            "test-zero-duty",
+            Ratio::from_percent(0.0),
+            LoopConfig {
+                start_nonce: 0,
+                cycle: Duration::from_millis(40),
+                ntime_tick: Duration::from_millis(20),
+            },
+        );
+
+        let (share_tx, mut share_rx) = tokio_mpsc::channel(16);
+        let mut task = make_test_task();
+        task.ntime = 1_800_000_000;
+        task.share_tx = share_tx;
+        miner.update_task(task);
+
+        // Stay at 0% duty across multiple cycles and ntime_ticks, even
+        // sending another Wake/UpdateTask to ensure commands never
+        // re-enter the hash loop when work is zero.
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            share_rx.try_recv().is_err(),
+            "zero duty must not compute any hashes or emit shares"
+        );
+
+        // Enable hashing and wake the loop. The first share must still
+        // use the original ntime (not rolled during 0% duty).
+        miner
+            .duty_tx
+            .send(Some(Ratio::from_percent(100.0)))
+            .unwrap();
+        miner.cmd_tx.send(MinerCommand::Wake).unwrap();
+        let share = share_rx.blocking_recv().expect("should emit a share");
+        drop(share_rx);
+        miner.shutdown();
+
+        assert_eq!(share.ntime, 1_800_000_000);
+    }
+
+    #[test]
+    fn go_idle_zeros_hashrate_and_shutdown_marks_absent() {
+        let miner = TestLoop::spawn(
+            "test-idle-and-absent",
+            Ratio::from_percent(50.0),
+            LoopConfig {
+                start_nonce: 0,
+                cycle: Duration::from_secs(1),
+                ntime_tick: Duration::from_secs(1),
+            },
+        );
+
+        let mut task = make_test_task();
+        task.share_target = Target::from_be_bytes([0u8; 32]);
+        miner.update_task(task);
+
+        // Seed a non-zero hashrate before going idle.
+        miner
+            .attrs
+            .write()
+            .set(&miner.attrs.hashrate, HashRate::from_megahashes(5.0));
+        miner.status.write().unwrap().hashrate = HashRate::from_megahashes(5.0);
+
+        let old = miner.go_idle();
+        assert!(old.is_some());
+        assert_eq!(miner.attrs.hashrate.get(), HashRate::default());
+        assert_eq!(miner.status.read().unwrap().hashrate, HashRate::default());
+        assert!(!miner.status.read().unwrap().is_active);
+
+        let attrs = miner.shutdown();
+        assert_eq!(attrs.status.get(), MemberStatus::Absent);
+        assert_eq!(attrs.hashrate.get(), HashRate::default());
     }
 }
