@@ -5,17 +5,20 @@
 //! boards to plug into, routes events between components, and manages board
 //! lifecycle (hotplug, emergency shutdown, etc.).
 
-use anyhow::Result;
 use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use futures::Stream;
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{StreamExt, StreamMap};
 use tokio_util::sync::CancellationToken;
 
-use futures::future::BoxFuture;
-
 use crate::{
-    board::{BackplaneConnector, BoardDescriptor, BoardInfo, VirtualBoardRegistry},
+    board::{
+        BackplaneConnector, BoardDescriptor, BoardInfo, BoardShutdown, ShutdownReason,
+        VirtualBoardRegistry,
+    },
     scheduler::ThreadRegistration,
     systree::{Claim, Cursor},
     tracing::prelude::*,
@@ -30,13 +33,86 @@ impl BoardRegistry {
     ///
     /// Uses pattern matching with specificity scoring to select the most
     /// appropriate board handler. When multiple patterns match, the one
-    /// with the highest specificity score wins.
+    /// with the highest specificity score wins. Logs a warning if
+    /// multiple descriptors tie for the highest specificity.
     ///
     /// Returns None if no registered boards match the device.
     pub fn find_descriptor(&self, device: &UsbDeviceInfo) -> Option<&'static BoardDescriptor> {
-        inventory::iter::<BoardDescriptor>()
-            .filter(|desc| desc.pattern.matches(device))
-            .max_by_key(|desc| desc.pattern.specificity())
+        select_best_descriptor(inventory::iter::<BoardDescriptor>(), device)
+    }
+}
+
+/// Selects the highest-specificity matching descriptor, logging a
+/// warning if multiple descriptors tie for the maximum score.
+fn select_best_descriptor<'a>(
+    descriptors: impl IntoIterator<Item = &'a BoardDescriptor>,
+    device: &UsbDeviceInfo,
+) -> Option<&'a BoardDescriptor> {
+    let mut best: Option<(&'a BoardDescriptor, u32)> = None;
+    let mut tied: Vec<&'static str> = Vec::new();
+
+    for desc in descriptors {
+        if !desc.pattern.matches(device) {
+            continue;
+        }
+        let score = desc.pattern.specificity();
+        match best {
+            Some((_, best_score)) if score < best_score => {}
+            Some((_, best_score)) if score == best_score => {
+                tied.push(desc.name);
+            }
+            _ => {
+                best = Some((desc, score));
+                tied.clear();
+            }
+        }
+    }
+
+    let (winner, score) = best?;
+    if !tied.is_empty() {
+        warn!(
+            selected = winner.name,
+            tied = ?tied,
+            specificity = score,
+            vid = %format!("{:04x}", device.vid),
+            pid = %format!("{:04x}", device.pid),
+            "Multiple board descriptors tied for highest specificity"
+        );
+    }
+    Some(winner)
+}
+
+/// Stream wrapper around a transport receiver that yields a single
+/// `None` item before closing.
+///
+/// Lets [`StreamMap`] callers detect when a transport closes without
+/// sending `InitialEnumerationComplete`.
+struct TransportStream {
+    rx: mpsc::Receiver<TransportEvent>,
+    closed: bool,
+}
+
+impl TransportStream {
+    fn new(rx: mpsc::Receiver<TransportEvent>) -> Self {
+        Self { rx, closed: false }
+    }
+}
+
+impl Stream for TransportStream {
+    type Item = Option<TransportEvent>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.closed {
+            return Poll::Ready(None);
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(event)) => Poll::Ready(Some(Some(event))),
+            Poll::Ready(None) => {
+                self.closed = true;
+                Poll::Ready(Some(None))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -89,10 +165,7 @@ impl Backplane {
     /// Runs the backplane until shutdown is requested, then stops all
     /// boards.
     pub async fn run(mut self, shutdown: CancellationToken) {
-        tokio::select! {
-            _ = self.route_events() => {}
-            _ = shutdown.cancelled() => {}
-        }
+        self.route_events(&shutdown).await;
 
         // Boards outlive their transports: the CPU miner's closes as
         // soon as its board is up. Stop them only on shutdown.
@@ -100,14 +173,18 @@ impl Backplane {
         self.shutdown_all_boards().await;
     }
 
-    /// Routes transport events until every transport closes. An
-    /// event that fails is logged, and routing goes on to the next.
-    async fn route_events(&mut self) {
+    /// Routes transport events until shutdown is requested or all
+    /// transports close.
+    ///
+    /// Shutdown is checked only while waiting for the next event, so an
+    /// in-flight connect or disconnect handler finishes cleanly instead
+    /// of dropping a half-started or half-stopped board.
+    async fn route_events(&mut self, shutdown: &CancellationToken) {
         // Multiplex the per-transport receivers. The number of transports is
         // how many initial-enumeration completions to wait for.
-        let mut streams: StreamMap<usize, ReceiverStream<TransportEvent>> = StreamMap::new();
+        let mut streams: StreamMap<usize, TransportStream> = StreamMap::new();
         for (i, rx) in std::mem::take(&mut self.event_rxs).into_iter().enumerate() {
-            streams.insert(i, ReceiverStream::new(rx));
+            streams.insert(i, TransportStream::new(rx));
         }
         let transport_count = streams.len();
         let mut completed: HashSet<usize> = HashSet::new();
@@ -119,43 +196,79 @@ impl Backplane {
             completion_sent = true;
         }
 
-        while let Some((transport, event)) = streams.next().await {
-            match event {
-                TransportEvent::Connected(device) => {
-                    if let Err(e) = self.handle_connected(device).await {
-                        error!(error = %e, "Failed to handle a connected device");
-                    }
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                next = streams.next() => next,
+            };
+            let Some((transport, item)) = next else {
+                break;
+            };
+
+            match item {
+                Some(TransportEvent::Connected(device)) => {
+                    self.handle_connected(device).await;
                 }
-                TransportEvent::Disconnected(key) => {
-                    if let Err(e) = self.handle_disconnected(key).await {
-                        error!(error = %e, "Failed to handle a disconnected device");
-                    }
+                Some(TransportEvent::Disconnected(key)) => {
+                    self.handle_disconnected(key).await;
                 }
-                TransportEvent::InitialEnumerationComplete => {
+                Some(TransportEvent::InitialEnumerationComplete) => {
                     completed.insert(transport);
                     if !completion_sent && completed.len() == transport_count {
                         self.send_enumeration_complete().await;
                         completion_sent = true;
                     }
                 }
+                None => {
+                    if completed.insert(transport) {
+                        warn!(
+                            transport,
+                            "Transport closed before initial enumeration completed"
+                        );
+                        if !completion_sent && completed.len() == transport_count {
+                            self.send_enumeration_complete().await;
+                            completion_sent = true;
+                        }
+                    }
+                }
             }
         }
     }
 
-    /// Shutdown all boards managed by this backplane.
+    /// Shuts down all boards managed by this backplane concurrently.
     async fn shutdown_all_boards(&mut self) {
-        let keys: Vec<DeviceKey> = self.boards.keys().cloned().collect();
+        let boards: Vec<ActiveBoard> = self.boards.drain().map(|(_, board)| board).collect();
+        futures::future::join_all(boards.into_iter().map(|mut board| async move {
+            board.shutdown(ShutdownReason::Graceful).await;
+            info!(
+                board = %board.info.key,
+                model = %board.info.model,
+                "Board stopped"
+            );
+        }))
+        .await;
+    }
 
-        for key in keys {
-            if let Some(mut board) = self.boards.remove(&key) {
-                board.shutdown().await;
-                info!(
-                    board = %board.info.model,
-                    serial = %board.serial(),
-                    "Board stopped"
-                );
-            }
+    /// Stops and removes any active board already running on `key`.
+    async fn stop_existing_board(&mut self, key: &DeviceKey) {
+        if let Some(mut replaced) = self.boards.remove(key) {
+            warn!(
+                board = %replaced.info.key,
+                model = %replaced.info.model,
+                "Board replaced by another on the same device"
+            );
+            replaced.shutdown(ShutdownReason::Graceful).await;
         }
+    }
+
+    /// Returns another active device whose board claims `board_key`,
+    /// if any.
+    fn find_duplicate_systree_key(&self, key: &DeviceKey, board_key: &str) -> Option<&DeviceKey> {
+        self.boards
+            .iter()
+            .find(|(other_key, board)| *other_key != key && board.info.key == board_key)
+            .map(|(other_key, _)| other_key)
     }
 
     /// Routes a board connection's parts to where they belong.
@@ -163,13 +276,15 @@ impl Backplane {
     /// The board is kept under the key of the device it runs on. A
     /// board already under that key is stopped first.
     async fn start_board(&mut self, key: DeviceKey, conn: BackplaneConnector) {
-        if let Some(mut replaced) = self.boards.remove(&key) {
+        self.stop_existing_board(&key).await;
+
+        if let Some(existing_device) = self.find_duplicate_systree_key(&key, &conn.info.key) {
             warn!(
-                board = %replaced.info.model,
-                serial = %replaced.serial(),
-                "Board replaced by another on the same device"
+                board = %conn.info.key,
+                existing_device = ?existing_device,
+                new_device = ?key,
+                "Duplicate board systree key across distinct devices"
             );
-            replaced.shutdown().await;
         }
 
         let BackplaneConnector {
@@ -185,8 +300,8 @@ impl Backplane {
             _claim: claim,
         };
         info!(
-            board = %board.info.model,
-            serial = %board.serial(),
+            board = %board.info.key,
+            model = %board.info.model,
             threads = threads.len(),
             "Board started."
         );
@@ -198,7 +313,7 @@ impl Backplane {
                 .await
             {
                 error!(
-                    board = %board.info.model,
+                    board = %board.info.key,
                     error = %e,
                     "Failed to send thread to scheduler"
                 );
@@ -228,13 +343,18 @@ impl Backplane {
     }
 
     /// Starts a board for a connected device, if the device is one.
-    async fn handle_connected(&mut self, device: Device) -> Result<()> {
+    async fn handle_connected(&mut self, device: Device) {
         let key = device.key();
+
+        // Stop any existing board on this device before calling the
+        // factory so old and new instances never open the same USB
+        // serial ports concurrently or tear down the new board.
+        self.stop_existing_board(&key).await;
 
         match device {
             Device::Usb(device_info) => {
                 let Some(descriptor) = self.registry.find_descriptor(&device_info) else {
-                    return Ok(());
+                    return;
                 };
 
                 info!(
@@ -256,7 +376,7 @@ impl Backplane {
                             error = %e,
                             "Failed to create board"
                         );
-                        return Ok(());
+                        return;
                     }
                 };
 
@@ -265,7 +385,7 @@ impl Backplane {
             Device::Cpu(device_info) => {
                 let Some(descriptor) = self.virtual_registry.find("cpu_miner") else {
                     error!("No virtual board descriptor found for cpu_miner");
-                    return Ok(());
+                    return;
                 };
 
                 info!(
@@ -282,32 +402,28 @@ impl Backplane {
                             error = %e,
                             "Failed to create CPU miner board"
                         );
-                        return Ok(());
+                        return;
                     }
                 };
 
                 self.start_board(key, conn).await;
             }
         }
-
-        Ok(())
     }
 
     /// Stops the board on a disconnected device.
     ///
     /// Most devices that a transport reports are not boards, and their
     /// removal changes nothing here.
-    async fn handle_disconnected(&mut self, key: DeviceKey) -> Result<()> {
+    async fn handle_disconnected(&mut self, key: DeviceKey) {
         if let Some(mut board) = self.boards.remove(&key) {
-            board.shutdown().await;
+            board.shutdown(ShutdownReason::Disconnected).await;
             info!(
-                board = %board.info.model,
-                serial = %board.serial(),
+                board = %board.info.key,
+                model = %board.info.model,
                 "Board disconnected"
             );
         }
-
-        Ok(())
     }
 }
 
@@ -318,19 +434,14 @@ impl Backplane {
 /// stays, absent, while a configuration entry includes its key.
 struct ActiveBoard {
     info: BoardInfo,
-    shutdown: Option<BoxFuture<'static, ()>>,
+    shutdown: Option<BoardShutdown>,
     _claim: Claim,
 }
 
 impl ActiveBoard {
-    /// Returns the board's serial number for a log entry.
-    fn serial(&self) -> &str {
-        self.info.serial_number.as_deref().unwrap_or("unknown")
-    }
-
-    async fn shutdown(&mut self) {
-        if let Some(fut) = self.shutdown.take() {
-            fut.await;
+    async fn shutdown(&mut self, reason: ShutdownReason) {
+        if let Some(shutdown) = self.shutdown.take() {
+            shutdown(reason).await;
         }
     }
 }
@@ -355,8 +466,7 @@ mod tests {
             .collection("boards")
     }
 
-    /// A board with no threads that sets `stopped` when the
-    /// backplane stops it.
+    /// Returns a board with no threads that sets `stopped` on shutdown.
     fn test_board(stopped: &Arc<AtomicBool>) -> BackplaneConnector {
         test_board_in(&test_boards(), stopped)
     }
@@ -377,9 +487,13 @@ mod tests {
             },
             claim,
             threads: Vec::new(),
-            shutdown: Some(Box::pin({
+            shutdown: Some(Box::new({
                 let stopped = stopped.clone();
-                async move { stopped.store(true, Ordering::SeqCst) }
+                move |_| {
+                    Box::pin(async move {
+                        stopped.store(true, Ordering::SeqCst);
+                    })
+                }
             })),
         }
     }
@@ -598,5 +712,334 @@ mod tests {
 
         shutdown.cancel();
         run.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_in_flight_disconnect_handler_to_finish() {
+        let (transport_tx, transport_rx) = mpsc::channel(1);
+        let (scheduler_tx, _scheduler_rx) = mpsc::channel(10);
+        let mut backplane = Backplane::new(vec![transport_rx], scheduler_tx, test_boards());
+
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let key = DeviceKey::Usb(DevicePath::new("/sys/devices/slow-board"));
+
+        let boards = test_boards();
+        const MODEL: BoardModel = BoardModel {
+            name: "Test Board",
+            key: "test-board",
+        };
+        let (attrs, claim) = BoardAttributes::attach(&boards, MODEL, "slow");
+        let conn = BackplaneConnector {
+            info: BoardInfo {
+                model: MODEL.name.into(),
+                key: attrs.key().into(),
+                serial_number: None,
+            },
+            claim,
+            threads: Vec::new(),
+            shutdown: Some(Box::new({
+                let started = started.clone();
+                let finished = finished.clone();
+                move |_| {
+                    Box::pin(async move {
+                        started.store(true, Ordering::SeqCst);
+                        time::sleep(Duration::from_secs(2)).await;
+                        finished.store(true, Ordering::SeqCst);
+                    })
+                }
+            })),
+        };
+        backplane.start_board(key.clone(), conn).await;
+
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(backplane.run(shutdown.clone()));
+
+        transport_tx
+            .send(TransportEvent::Disconnected(key))
+            .await
+            .unwrap();
+        // Let the disconnect handler start its shutdown future
+        time::sleep(Duration::from_millis(500)).await;
+        assert!(started.load(Ordering::SeqCst));
+        assert!(!finished.load(Ordering::SeqCst));
+
+        // Cancel backplane mid-disconnect; the in-flight handler must
+        // still finish.
+        shutdown.cancel();
+        run.await.unwrap();
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "in-flight disconnect shutdown was dropped on backplane cancellation"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transport_closing_before_enumeration_still_completes_startup() {
+        let (first_tx, first_rx) = mpsc::channel(1);
+        let (second_tx, second_rx) = mpsc::channel(1);
+        let (scheduler_tx, mut scheduler_rx) = mpsc::channel(10);
+        let enumerated = Arc::new(AtomicBool::new(false));
+        let backplane = Backplane::new(vec![first_rx, second_rx], scheduler_tx, test_boards())
+            .when_enumerated({
+                let enumerated = enumerated.clone();
+                move || enumerated.store(true, Ordering::SeqCst)
+            });
+
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(backplane.run(shutdown.clone()));
+
+        // First transport enumerates and stays open (like USB hotplug).
+        first_tx
+            .send(TransportEvent::InitialEnumerationComplete)
+            .await
+            .unwrap();
+        time::sleep(Duration::from_secs(1)).await;
+        assert!(!enumerated.load(Ordering::SeqCst));
+
+        // Second transport closes without sending
+        // InitialEnumerationComplete.
+        drop(second_tx);
+        time::sleep(Duration::from_secs(1)).await;
+
+        assert!(
+            enumerated.load(Ordering::SeqCst),
+            "startup stalled when a transport closed early"
+        );
+        assert!(matches!(
+            scheduler_rx.try_recv(),
+            Ok(ThreadRegistration::InitialEnumerationComplete)
+        ));
+
+        drop(first_tx);
+        shutdown.cancel();
+        run.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_all_boards_runs_concurrently() {
+        let (_transport_tx, transport_rx) = mpsc::channel(1);
+        let (scheduler_tx, _scheduler_rx) = mpsc::channel(10);
+        let boards = test_boards();
+        let mut backplane = Backplane::new(vec![transport_rx], scheduler_tx, boards.clone());
+
+        let make_slow = |serial: &str| {
+            const MODEL: BoardModel = BoardModel {
+                name: "Test Board",
+                key: "test-board",
+            };
+            let (attrs, claim) = BoardAttributes::attach(&boards, MODEL, serial);
+            BackplaneConnector {
+                info: BoardInfo {
+                    model: MODEL.name.into(),
+                    key: attrs.key().into(),
+                    serial_number: Some(serial.into()),
+                },
+                claim,
+                threads: Vec::new(),
+                shutdown: Some(Box::new(|_| {
+                    Box::pin(async {
+                        time::sleep(Duration::from_secs(2)).await;
+                    })
+                })),
+            }
+        };
+
+        backplane
+            .start_board(
+                DeviceKey::Usb(DevicePath::new("/sys/devices/board-1")),
+                make_slow("1"),
+            )
+            .await;
+        backplane
+            .start_board(
+                DeviceKey::Usb(DevicePath::new("/sys/devices/board-2")),
+                make_slow("2"),
+            )
+            .await;
+
+        let start = time::Instant::now();
+        backplane.shutdown_all_boards().await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected concurrent shutdown in ~2s, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_and_shutdown_pass_distinct_shutdown_reasons() {
+        use parking_lot::Mutex;
+
+        let (transport_tx, transport_rx) = mpsc::channel(1);
+        let (scheduler_tx, _scheduler_rx) = mpsc::channel(10);
+        let boards = test_boards();
+        let mut backplane = Backplane::new(vec![transport_rx], scheduler_tx, boards.clone());
+
+        let make_recording = |serial: &str, seen: Arc<Mutex<Option<ShutdownReason>>>| {
+            const MODEL: BoardModel = BoardModel {
+                name: "Test Board",
+                key: "test-board",
+            };
+            let (attrs, claim) = BoardAttributes::attach(&boards, MODEL, serial);
+            BackplaneConnector {
+                info: BoardInfo {
+                    model: MODEL.name.into(),
+                    key: attrs.key().into(),
+                    serial_number: Some(serial.into()),
+                },
+                claim,
+                threads: Vec::new(),
+                shutdown: Some(Box::new(move |reason| {
+                    Box::pin(async move {
+                        *seen.lock() = Some(reason);
+                    })
+                })),
+            }
+        };
+
+        let unplugged_reason = Arc::new(Mutex::new(None));
+        let unplugged_key = DeviceKey::Usb(DevicePath::new("/sys/devices/unplugged"));
+        backplane
+            .start_board(
+                unplugged_key.clone(),
+                make_recording("1", unplugged_reason.clone()),
+            )
+            .await;
+
+        let graceful_reason = Arc::new(Mutex::new(None));
+        let graceful_key = DeviceKey::Usb(DevicePath::new("/sys/devices/graceful"));
+        backplane
+            .start_board(graceful_key, make_recording("2", graceful_reason.clone()))
+            .await;
+
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(backplane.run(shutdown.clone()));
+
+        transport_tx
+            .send(TransportEvent::Disconnected(unplugged_key))
+            .await
+            .unwrap();
+        time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(*unplugged_reason.lock(), Some(ShutdownReason::Disconnected));
+
+        shutdown.cancel();
+        run.await.unwrap();
+        assert_eq!(*graceful_reason.lock(), Some(ShutdownReason::Graceful));
+    }
+
+    #[tokio::test]
+    async fn duplicate_systree_key_across_distinct_devices_is_detected() {
+        let (_transport_tx, transport_rx) = mpsc::channel(1);
+        let (scheduler_tx, _scheduler_rx) = mpsc::channel(10);
+        let boards = test_boards();
+        let mut backplane = Backplane::new(vec![transport_rx], scheduler_tx, boards.clone());
+
+        let first_key = DeviceKey::Usb(DevicePath::new("/sys/devices/first"));
+        let second_key = DeviceKey::Usb(DevicePath::new("/sys/devices/second"));
+        let stopped_a = Arc::new(AtomicBool::new(false));
+        let stopped_b = Arc::new(AtomicBool::new(false));
+
+        backplane
+            .start_board(first_key.clone(), test_board_in(&boards, &stopped_a))
+            .await;
+        assert_eq!(
+            backplane.find_duplicate_systree_key(&second_key, "test-board-unknown"),
+            Some(&first_key)
+        );
+        // Same device key is replacement, not a cross-device duplicate
+        assert_eq!(
+            backplane.find_duplicate_systree_key(&first_key, "test-board-unknown"),
+            None
+        );
+
+        backplane
+            .start_board(second_key.clone(), test_board_in(&boards, &stopped_b))
+            .await;
+        assert!(!stopped_a.load(Ordering::SeqCst));
+        assert!(!stopped_b.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn handle_connected_stops_existing_board_before_factory() {
+        let (_transport_tx, transport_rx) = mpsc::channel(1);
+        let (scheduler_tx, _scheduler_rx) = mpsc::channel(10);
+        let boards = test_boards();
+        let mut backplane = Backplane::new(vec![transport_rx], scheduler_tx, boards.clone());
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let path = DevicePath::new("/sys/devices/replaced-board");
+        let key = DeviceKey::Usb(path.clone());
+        backplane
+            .start_board(key, test_board_in(&boards, &stopped))
+            .await;
+
+        // Connected event for the same device key stops the prior board
+        // before attempting to construct a new one.
+        let device = Device::Usb(UsbDeviceInfo {
+            device_path: path,
+            ..Default::default()
+        });
+        backplane.handle_connected(device).await;
+
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "existing board was not stopped before factory lookup"
+        );
+    }
+
+    #[test]
+    fn select_best_descriptor_picks_highest_specificity_and_handles_ties() {
+        use crate::board::pattern::{BoardPattern, Match, StringMatch};
+
+        fn dummy_factory(
+            _: UsbDeviceInfo,
+            _: Cursor,
+        ) -> futures::future::BoxFuture<'static, anyhow::Result<BackplaneConnector>> {
+            Box::pin(async { Err(anyhow::anyhow!("unused")) })
+        }
+
+        let generic = BoardDescriptor {
+            pattern: BoardPattern {
+                vid: Match::Specific(0x1234),
+                ..BoardPattern::wildcard()
+            },
+            name: "Generic",
+            create_fn: dummy_factory,
+        };
+        let specific_a = BoardDescriptor {
+            pattern: BoardPattern {
+                vid: Match::Specific(0x1234),
+                product: Match::Specific(StringMatch::Exact("Board")),
+                ..BoardPattern::wildcard()
+            },
+            name: "Specific A",
+            create_fn: dummy_factory,
+        };
+        let specific_b = BoardDescriptor {
+            pattern: BoardPattern {
+                vid: Match::Specific(0x1234),
+                manufacturer: Match::Specific(StringMatch::Exact("Vendor")),
+                ..BoardPattern::wildcard()
+            },
+            name: "Specific B",
+            create_fn: dummy_factory,
+        };
+
+        let device = UsbDeviceInfo {
+            vid: 0x1234,
+            manufacturer: Some("Vendor".into()),
+            product: Some("Board".into()),
+            ..Default::default()
+        };
+
+        let best = select_best_descriptor([&generic, &specific_a], &device).unwrap();
+        assert_eq!(best.name, "Specific A");
+
+        // Tie between specific_a and specific_b selects one without
+        // panicking.
+        let tied = select_best_descriptor([&generic, &specific_a, &specific_b], &device).unwrap();
+        assert_eq!(tied.name, "Specific A");
     }
 }

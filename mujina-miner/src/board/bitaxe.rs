@@ -195,9 +195,11 @@ async fn create_from_usb(
     );
     let threads: Vec<Box<dyn HashThread>> = vec![Box::new(thread)];
 
-    let shutdown = Box::pin(async move {
-        cancel.cancel();
-        let _ = monitor_handle.await;
+    let shutdown: super::BoardShutdown = Box::new(move |_reason| {
+        Box::pin(async move {
+            cancel.cancel();
+            let _ = monitor_handle.await;
+        })
     });
 
     Ok(BackplaneConnector {
