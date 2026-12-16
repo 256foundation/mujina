@@ -12,7 +12,7 @@ use super::register::{
     AnalogMux, ChipModel, CoreCommand, CoreRegister, HashCountingNumber, MiscControl, PllDivider,
     SoftResetControl,
 };
-use crate::types::{Frequency, HashRate};
+use crate::types::{Frequency, HashRate, Voltage};
 
 /// Per-chip-model configuration.
 ///
@@ -54,6 +54,19 @@ pub struct ChipConfig {
     /// Nameplate hashrate of one chip: a production machine's
     /// specified hashrate over its chip count, rounded.
     pub nameplate: HashRate,
+
+    /// Core voltage one chip needs at each frequency, or `None` when
+    /// unmeasured.
+    ///
+    /// A board's rail voltage is this voltage multiplied by the number
+    /// of series domains.
+    pub core_voltage: Option<VoltageCurve>,
+
+    /// Maximum core voltage allowed per chip, or `None` when unknown.
+    ///
+    /// A board's rail voltage may not exceed this voltage multiplied by
+    /// the number of series domains.
+    pub core_voltage_limit: Option<Voltage>,
 
     /// Soft reset value written broadcast before configuration.
     pub soft_reset_defaults: SoftResetControl,
@@ -105,6 +118,76 @@ impl ChipConfig {
         HashCountingNumber::from(units as u32)
     }
 
+    /// Returns the share of full power the chip draws at `freq`.
+    ///
+    /// Dynamic power goes as the core voltage squared times the
+    /// clock, and the voltage follows the curve, so power rises
+    /// faster than the clock. Full power is the default frequency
+    /// on the curve. A model without a curve runs at one voltage,
+    /// where power is linear in the clock. Static power is ignored.
+    ///
+    /// `floor` is a core voltage the chip's supply will not go
+    /// below, because something other than this chip's need keeps
+    /// it up. The chip then runs at the floor wherever its curve
+    /// asks for less, and draws more than on the curve alone. Under
+    /// a floor above the curve at the default frequency, the chip
+    /// passes full power below that frequency. A model without a
+    /// curve has no voltage to compare, so its floor does not count.
+    pub fn power_fraction_at(&self, freq: Frequency, floor: Option<Voltage>) -> f32 {
+        let on_curve = |f: Frequency| match &self.core_voltage {
+            Some(curve) => curve.voltage_at(f).volts(),
+            None => 1.0,
+        };
+        let supplied = |f: Frequency| match (floor, &self.core_voltage) {
+            (Some(floor), Some(_)) => on_curve(f).max(floor.volts()),
+            _ => on_curve(f),
+        };
+        let power = |volts: f32, f: Frequency| volts * volts * f.mhz();
+        power(supplied(freq), freq) / power(on_curve(self.default_freq), self.default_freq)
+    }
+
+    /// Returns the ramp-grid frequency whose modeled power is
+    /// nearest `fraction` of full, or `None` for a fraction of zero
+    /// or less, which means off.
+    ///
+    /// The grid runs from the reset frequency to the default
+    /// frequency in ramp steps, so a small fraction floors at the
+    /// reset frequency and 1.0 is the default frequency.
+    ///
+    /// `floor` is the voltage floor of
+    /// [`power_fraction_at`](Self::power_fraction_at). The chip
+    /// draws more under a floor, so the frequency for a fraction is
+    /// then no higher than without one, and 1.0 may be below the
+    /// default frequency.
+    pub fn frequency_for_power_fraction(
+        &self,
+        fraction: f32,
+        floor: Option<Voltage>,
+    ) -> Option<Frequency> {
+        if !fraction.is_finite() || fraction <= 0.0 {
+            return None;
+        }
+        let fraction = fraction.min(1.0);
+        let start = *self.freq_range.start();
+        let full = self.default_freq;
+        let mut best = start;
+        let mut best_error = f32::MAX;
+        let mut current = start;
+        loop {
+            let error = (self.power_fraction_at(current, floor) - fraction).abs();
+            if error < best_error {
+                best_error = error;
+                best = current;
+            }
+            if current >= full {
+                break;
+            }
+            let next = Frequency::from_hz(current.hz() + self.ramp_step.hz());
+            current = if next > full { full } else { next };
+        }
+        Some(best)
+    }
+
     /// Calculates the optimal PLL configuration for `freq`.
     ///
     /// Searches the space defined by `pll_params` for dividers that
@@ -130,6 +213,9 @@ impl ChipConfig {
                 for post_div2 in (1..=post_div1).rev() {
                     let fb_div_f =
                         (post_div1 * post_div2) as f32 * target_mhz * ref_div as f32 / CRYSTAL_MHZ;
+                    if !fb_div_f.is_finite() || fb_div_f < 0.0 || fb_div_f > f32::from(u16::MAX) {
+                        continue;
+                    }
                     let fb_div = fb_div_f.round() as u16;
 
                     if fb_div < params.fb_div_min || fb_div > params.fb_div_max {
@@ -163,6 +249,9 @@ impl ChipConfig {
 /// BM1362 defaults (EmberOne00, S19 J Pro). The frequency range and
 /// ramp step follow the S19 J Pro capture's ramp; the PLL bounds
 /// follow the model's row in REFERENCE.md.
+///
+/// The limit on the chip's core voltage is not known yet, so a
+/// board's own limit on its rail is the cap.
 pub fn bm1362() -> ChipConfig {
     ChipConfig {
         model: ChipModel::BM1362,
@@ -171,6 +260,19 @@ pub fn bm1362() -> ChipConfig {
         ramp_step: Frequency::from_mhz(6.25),
         // S19j Pro: 104 TH/s over 378 chips
         nameplate: HashRate::from_gigahashes(275.0),
+        // Measured on an EmberOne00, whose twelve chips in series
+        // run on 3.075 V at the reset frequency and 3.84 V at 525 MHz
+        core_voltage: Some(VoltageCurve {
+            low: OperatingPoint {
+                frequency: Frequency::from_mhz(56.25),
+                voltage: Voltage::from_volts(0.25625),
+            },
+            high: OperatingPoint {
+                frequency: Frequency::from_mhz(525.0),
+                voltage: Voltage::from_volts(0.32),
+            },
+        }),
+        core_voltage_limit: None,
         soft_reset_defaults: SoftResetControl::defaults(ChipModel::BM1362),
         core_reset: SoftResetControl::core_reset(ChipModel::BM1362),
         misc_control: MiscControl::reporting_enabled(ChipModel::BM1362),
@@ -192,6 +294,10 @@ pub fn bm1362() -> ChipConfig {
 /// BM1370 defaults (Bitaxe Gamma, S21 Pro). The frequency range and
 /// ramp step follow the S21 Pro capture's ramp; the PLL bounds
 /// follow the model's row in REFERENCE.md.
+///
+/// The 1.3 V core voltage limit comes from the Bitaxe board code,
+/// which allows clients to request 1.0--1.3 V. esp-miner offers
+/// 1.0--1.25 V for the chip. The chip's true hardware limit is unknown.
 pub fn bm1370() -> ChipConfig {
     ChipConfig {
         model: ChipModel::BM1370,
@@ -200,6 +306,20 @@ pub fn bm1370() -> ChipConfig {
         ramp_step: Frequency::from_mhz(6.25),
         // S21 Pro: 234 TH/s over 195 chips
         nameplate: HashRate::from_terahashes(1.2),
+        // esp-miner runs a Bitaxe Gamma at 1.15 V and 525 MHz and
+        // offers 1.0 V as its lowest core voltage. The lower point
+        // is that option at the reset frequency.
+        core_voltage: Some(VoltageCurve {
+            low: OperatingPoint {
+                frequency: Frequency::from_mhz(56.25),
+                voltage: Voltage::from_volts(1.0),
+            },
+            high: OperatingPoint {
+                frequency: Frequency::from_mhz(525.0),
+                voltage: Voltage::from_volts(1.15),
+            },
+        }),
+        core_voltage_limit: Some(Voltage::from_volts(1.3)),
         soft_reset_defaults: SoftResetControl::defaults(ChipModel::BM1370),
         core_reset: SoftResetControl::core_reset(ChipModel::BM1370),
         misc_control: MiscControl::reporting_enabled(ChipModel::BM1370),
@@ -215,6 +335,55 @@ pub fn bm1370() -> ChipConfig {
             vco_min_mhz: 1600.0,
             vco_max_mhz: 3200.0,
         },
+    }
+}
+
+/// The core voltage one chip needs at a frequency, as the line
+/// through two measured operating points.
+///
+/// The chip needs more voltage as its clock rises, and the
+/// relation is close to linear over the mining range. The line
+/// extends past either point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoltageCurve {
+    /// The lower point, at the reset frequency.
+    pub low: OperatingPoint,
+    /// The upper point, near the top of the mining range.
+    pub high: OperatingPoint,
+}
+
+/// A frequency and the core voltage one chip runs on at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperatingPoint {
+    pub frequency: Frequency,
+    pub voltage: Voltage,
+}
+
+impl VoltageCurve {
+    /// Returns the curve moved up by `offset` at all frequencies.
+    ///
+    /// A negative offset moves it down. A thread whose client
+    /// offsets the voltage works from the shifted curve, for the
+    /// voltage it asks for and for its power model alike. Full
+    /// power is then the default frequency on the shifted curve.
+    pub fn shifted(self, offset: Voltage) -> Self {
+        let moved = |point: OperatingPoint| OperatingPoint {
+            voltage: Voltage::from_uv(point.voltage.uv() + offset.uv()),
+            ..point
+        };
+        Self {
+            low: moved(self.low),
+            high: moved(self.high),
+        }
+    }
+
+    /// Returns the voltage one chip needs at `freq`.
+    pub fn voltage_at(&self, freq: Frequency) -> Voltage {
+        let volts_per_mhz = (self.high.voltage.volts() - self.low.voltage.volts())
+            / (self.high.frequency.mhz() - self.low.frequency.mhz());
+        let volts =
+            self.low.voltage.volts() + volts_per_mhz * (freq.mhz() - self.low.frequency.mhz());
+        Voltage::from_volts(volts)
     }
 }
 
@@ -263,6 +432,246 @@ mod tests {
         PllDivider {
             vco_sel: VcoSel::High,
             ..low(fb_div, ref_div, post_div)
+        }
+    }
+
+    #[test]
+    fn voltage_curve_interpolates_between_its_points() {
+        let curve = VoltageCurve {
+            low: OperatingPoint {
+                frequency: Frequency::from_mhz(100.0),
+                voltage: Voltage::from_volts(0.2),
+            },
+            high: OperatingPoint {
+                frequency: Frequency::from_mhz(500.0),
+                voltage: Voltage::from_volts(0.3),
+            },
+        };
+
+        assert_eq!(
+            curve.voltage_at(Frequency::from_mhz(100.0)),
+            Voltage::from_volts(0.2)
+        );
+        assert_eq!(
+            curve.voltage_at(Frequency::from_mhz(500.0)),
+            Voltage::from_volts(0.3)
+        );
+        assert_eq!(
+            curve.voltage_at(Frequency::from_mhz(300.0)),
+            Voltage::from_volts(0.25)
+        );
+        // The line extends past its upper point
+        assert_eq!(
+            curve.voltage_at(Frequency::from_mhz(700.0)),
+            Voltage::from_volts(0.35)
+        );
+    }
+
+    #[test]
+    fn power_fraction_is_one_at_full_and_rises_with_the_clock() {
+        let config = bm1362();
+        assert_eq!(config.power_fraction_at(config.default_freq, None), 1.0);
+
+        let mut last = 0.0;
+        for mhz in [56.25, 100.0, 200.0, 350.0, 500.0, 525.0] {
+            let fraction = config.power_fraction_at(Frequency::from_mhz(mhz), None);
+            assert!(fraction > last, "{mhz} MHz");
+            last = fraction;
+        }
+        // Voltage rises with the clock, so power rises faster than
+        // the clock. At 350 of 525 MHz, two thirds of the clock draws
+        // about half the power.
+        let at_350 = config.power_fraction_at(Frequency::from_mhz(350.0), None);
+        assert!(at_350 > 0.45 && at_350 < 0.60, "{at_350}");
+    }
+
+    #[test]
+    fn power_fraction_is_linear_in_the_clock_without_a_curve() {
+        let config = ChipConfig {
+            core_voltage: None,
+            ..bm1370()
+        };
+        let (start, full) = (*config.freq_range.start(), config.default_freq);
+
+        for hz in (start.hz()..=full.hz()).step_by(config.ramp_step.hz() as usize) {
+            let freq = Frequency::from_hz(hz);
+            let fraction = config.power_fraction_at(freq, None);
+            let share = hz as f32 / full.hz() as f32;
+            assert!((fraction - share).abs() < 1e-6, "{freq}: {fraction}");
+        }
+    }
+
+    #[test]
+    fn frequency_for_power_fraction_walks_the_ramp_grid() {
+        let config = bm1362();
+
+        assert_eq!(config.frequency_for_power_fraction(0.0, None), None);
+        assert_eq!(config.frequency_for_power_fraction(-0.5, None), None);
+        assert_eq!(config.frequency_for_power_fraction(f32::NAN, None), None);
+        assert_eq!(
+            config.frequency_for_power_fraction(f32::NEG_INFINITY, None),
+            None
+        );
+        assert_eq!(
+            config.frequency_for_power_fraction(f32::INFINITY, None),
+            None
+        );
+        assert_eq!(
+            config.frequency_for_power_fraction(1.5, None),
+            Some(config.default_freq)
+        );
+        assert_eq!(
+            config.frequency_for_power_fraction(1.0, None),
+            Some(config.default_freq)
+        );
+        assert_eq!(
+            config.frequency_for_power_fraction(0.001, None),
+            Some(*config.freq_range.start())
+        );
+
+        // Each answer lies on the grid and models nearest the ask
+        let half = config.frequency_for_power_fraction(0.5, None).unwrap();
+        assert_eq!(
+            (half.hz() - config.freq_range.start().hz()) % config.ramp_step.hz(),
+            0
+        );
+        let modeled = config.power_fraction_at(half, None);
+        assert!((modeled - 0.5).abs() < 0.02, "{modeled}");
+    }
+
+    /// Returns the frequencies of a chip's ramp grid, from its reset
+    /// frequency to its default frequency.
+    fn ramp_grid(config: &ChipConfig) -> Vec<Frequency> {
+        let (start, full) = (config.freq_range.start().hz(), config.default_freq.hz());
+        (start..=full)
+            .step_by(config.ramp_step.hz() as usize)
+            .map(Frequency::from_hz)
+            .collect()
+    }
+
+    #[test]
+    fn a_floor_under_the_curve_changes_nothing() {
+        let config = bm1370();
+        let curve = config.core_voltage.unwrap();
+        let under = Some(Voltage::from_uv(curve.low.voltage.uv() - 50_000));
+
+        for freq in ramp_grid(&config) {
+            assert_eq!(
+                config.power_fraction_at(freq, under),
+                config.power_fraction_at(freq, None),
+                "{freq}"
+            );
+        }
+        for percent in 1..=100 {
+            let fraction = percent as f32 / 100.0;
+            assert_eq!(
+                config.frequency_for_power_fraction(fraction, under),
+                config.frequency_for_power_fraction(fraction, None),
+                "{fraction}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_floor_over_the_curve_gives_the_power_of_the_floor_voltage() {
+        let config = bm1370();
+        let curve = config.core_voltage.unwrap();
+        let full = curve.voltage_at(config.default_freq);
+        let half_clock = Frequency::from_mhz(262.5);
+        assert!(curve.voltage_at(half_clock) < full);
+
+        // Kept at the voltage of full power, the chip draws power in
+        // proportion to its clock, which is more than on its curve
+        let kept = config.power_fraction_at(half_clock, Some(full));
+        assert!((kept - 0.5).abs() < 1e-6, "{kept}");
+        assert!(kept > config.power_fraction_at(half_clock, None));
+
+        // Where the curve asks for more than the floor, the floor
+        // does not count
+        assert_eq!(
+            config.power_fraction_at(config.default_freq, Some(full)),
+            1.0
+        );
+    }
+
+    #[test]
+    fn a_floor_over_the_curve_at_the_default_frequency_passes_full_power_below_it() {
+        let config = bm1370();
+        let curve = config.core_voltage.unwrap();
+        let over = Voltage::from_uv(curve.voltage_at(config.default_freq).uv() + 100_000);
+
+        assert!(config.power_fraction_at(config.default_freq, Some(over)) > 1.0);
+        let full = config
+            .frequency_for_power_fraction(1.0, Some(over))
+            .unwrap();
+        assert!(full < config.default_freq, "{full}");
+    }
+
+    #[test]
+    fn the_frequency_under_a_floor_models_nearest_the_fraction_asked() {
+        let config = bm1370();
+        let floor = Some(Voltage::from_volts(1.12));
+        let grid = ramp_grid(&config);
+
+        for fraction in [0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            let picked = config
+                .frequency_for_power_fraction(fraction, floor)
+                .unwrap();
+            let error = |freq: Frequency| (config.power_fraction_at(freq, floor) - fraction).abs();
+            assert!(grid.contains(&picked), "{fraction}");
+            assert!(
+                grid.iter().all(|&freq| error(picked) <= error(freq)),
+                "{fraction}"
+            );
+            // The chip draws more under the floor, so the clock for
+            // the same power is no faster than on the curve alone
+            let alone = config.frequency_for_power_fraction(fraction, None).unwrap();
+            assert!(picked <= alone, "{fraction}");
+        }
+    }
+
+    #[test]
+    fn a_floor_does_not_count_without_a_curve() {
+        let config = ChipConfig {
+            core_voltage: None,
+            ..bm1370()
+        };
+        let floor = Some(Voltage::from_volts(1.2));
+
+        let half_clock = Frequency::from_hz(config.default_freq.hz() / 2);
+        let half = config.power_fraction_at(half_clock, floor);
+        assert!((half - 0.5).abs() < 1e-6, "{half}");
+    }
+
+    #[test]
+    fn a_shifted_curve_asks_for_the_offset_more_at_each_frequency() {
+        let curve = bm1370().core_voltage.unwrap();
+        let offset = Voltage::from_mv(-20);
+
+        let shifted = curve.shifted(offset);
+
+        for mhz in [56.25, 300.0, 525.0, 600.0] {
+            let freq = Frequency::from_mhz(mhz);
+            let moved = shifted.voltage_at(freq).uv() - curve.voltage_at(freq).uv();
+            assert!((moved - offset.uv()).abs() <= 1, "{mhz} MHz: {moved}");
+        }
+        assert_eq!(curve.shifted(Voltage::default()), curve);
+    }
+
+    #[test]
+    fn full_power_stays_at_the_default_frequency_on_a_shifted_curve() {
+        for offset in [Voltage::from_mv(-50), Voltage::from_mv(50)] {
+            let chip = bm1370();
+            let config = ChipConfig {
+                core_voltage: chip.core_voltage.map(|curve| curve.shifted(offset)),
+                ..chip
+            };
+
+            assert_eq!(config.power_fraction_at(config.default_freq, None), 1.0);
+            assert_eq!(
+                config.frequency_for_power_fraction(1.0, None),
+                Some(config.default_freq)
+            );
         }
     }
 
