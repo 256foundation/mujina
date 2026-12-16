@@ -2,7 +2,11 @@ pub mod attributes;
 pub(crate) mod bitaxe;
 pub(crate) mod cpu;
 pub(crate) mod emberone00;
+mod fault;
 pub mod pattern;
+mod shutdown;
+#[cfg(test)]
+mod testing;
 
 use anyhow::Result;
 use futures::future::BoxFuture;

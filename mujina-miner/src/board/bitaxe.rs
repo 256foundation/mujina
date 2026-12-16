@@ -1,11 +1,6 @@
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
-use std::{
-    fmt,
-    ops::RangeInclusive,
-    sync::{Arc, Mutex as StdMutex},
-    time::Duration,
-};
+use std::{fmt, ops::RangeInclusive, sync::Arc, time::Duration};
 use tokio::{
     sync::{Mutex, watch},
     task::JoinHandle,
@@ -46,7 +41,7 @@ use crate::{
         tps546::{Tps546, Tps546Config, Tps546Regulator},
     },
     regulator::{ClientRequest, Constraints, Regulator, RegulatorAttributes},
-    systree::{Cursor, Report, WriteGuard},
+    systree::{Cursor, Fault, Report, Setting, WriteGuard},
     tracing::prelude::*,
     transport::{
         UsbDeviceInfo,
@@ -56,8 +51,11 @@ use crate::{
 };
 
 use super::{
-    BackplaneConnector, BoardAttributes, BoardInfo, BoardModel,
+    BackplaneConnector, BoardAttributes, BoardInfo, BoardModel, BoardShutdown, ShutdownReason,
+    attributes::fault_temperature,
+    fault::{BadPasses, BoardFault, CHIP_0, FaultLatch, ThermalStop, cool_enough},
     pattern::{Match, StringMatch},
+    shutdown::ChainShutdown,
 };
 
 /// Board model reported by the Bitaxe Gamma.
@@ -68,9 +66,9 @@ const MODEL: BoardModel = BoardModel {
 
 /// Allowed output voltage range for the core power rail.
 ///
-/// The board sets the limits, and they are narrower than the
-/// regulator chip's own range, which reaches 2.0 V and would damage
-/// the ASIC.
+/// Matches the TPS546 `VOUT_MIN` and `VOUT_MAX` limits programmed into
+/// hardware so neither software nor PMBus can drive the BM1370 above
+/// 1.3 V.
 const CORE_VOLTAGE_LIMITS: RangeInclusive<Voltage> =
     Voltage::from_volts(1.0)..=Voltage::from_volts(1.3);
 
@@ -79,6 +77,13 @@ const CORE_VOLTAGE_LIMITS: RangeInclusive<Voltage> =
 /// Without a thermal control loop, an unset target runs the fan at
 /// full speed.
 const DEFAULT_FAN_DUTY: Ratio = Ratio::from_percent(100.0);
+
+/// Built-in chip diode fault temperature.
+///
+/// The board stops its hash chain when the chip diode reaches this
+/// temperature. Clients may lower the threshold but cannot raise it
+/// above this limit.
+const CHIP_FAULT: Temperature = Temperature::from_celsius(80.0);
 
 inventory::submit! {
     crate::board::BoardDescriptor {
@@ -150,13 +155,10 @@ async fn create_from_usb(
 
     let (thread_shutdown_tx, thread_shutdown_rx) = watch::channel(());
 
-    let thread_name = match &device.serial_number {
-        Some(serial) => format!("Bitaxe-Gamma-{}", &serial[..8.min(serial.len())]),
-        None => "Bitaxe-Gamma".to_string(),
-    };
-
     let (board, claim) = BoardAttributes::attach_usb(&boards, MODEL, &device);
-    let (attrs, client_request) = BitaxeAttributes::attach(board.clone(), &hardware.regulator);
+    let thread_name = board.thread_name("Bitaxe-Gamma");
+    let (attrs, mut client_request) = BitaxeAttributes::attach(board.clone(), &hardware.regulator);
+    let (latch, run_signal) = FaultLatch::new(board.clone(), attrs.fault.clone());
 
     let info = BoardInfo {
         model: MODEL.name.to_string(),
@@ -164,26 +166,36 @@ async fn create_from_usb(
         serial_number: device.serial_number.clone(),
     };
 
+    // Apply configured voltage bounds before starting the hash thread
+    // or spawning the follower task.
+    client_request.apply_initial().await;
+
     let cancel = CancellationToken::new();
-    let monitor_handle = hardware.spawn_monitor(attrs, thread_shutdown_tx, cancel.clone());
+    let monitor_handle = hardware.spawn_monitor(attrs, latch, cancel.clone());
 
     // Track client voltage bounds as a separate regulator consumer
     // alongside the hash thread until board shutdown.
-    tokio::spawn(client_request.follow(cancel.clone()));
+    let client_request_handle = tokio::spawn(client_request.follow(cancel.clone()));
 
     let BitaxeDevice {
         data_reader,
         data_writer,
+        emc2101,
         reset_line,
         regulator,
         ..
     } = hardware;
+    let chain = ChainShutdown::new(
+        thread_shutdown_tx,
+        Box::new(reset_line.clone()),
+        regulator.clone(),
+    );
 
     let peripherals = BoardPeripherals {
         reset_line: Box::new(reset_line),
         regulator: regulator.consumer("hash thread"),
         power_ceiling: peripherals::unlimited_power(),
-        run_signal: watch::channel(bm13xx::peripherals::RunSignal::Run).1,
+        run_signal,
     };
 
     let chip = chip_config::bm1370();
@@ -202,10 +214,20 @@ async fn create_from_usb(
     );
     let threads: Vec<Box<dyn HashThread>> = vec![Box::new(thread)];
 
-    let shutdown: super::BoardShutdown = Box::new(move |_reason| {
+    let shutdown: BoardShutdown = Box::new(move |reason| {
         Box::pin(async move {
             cancel.cancel();
             let _ = monitor_handle.await;
+            let _ = client_request_handle.await;
+            chain.run(reason).await;
+
+            if reason == ShutdownReason::Graceful {
+                // Reduce fan speed only after the chips are powered off
+                let quiet = Percent::new_clamped(25);
+                if let Err(e) = emc2101.lock().await.set_fan_speed(quiet).await {
+                    warn!("Failed to reduce fan speed: {}", e);
+                }
+            }
         })
     });
 
@@ -230,6 +252,17 @@ struct BitaxeAttributes {
     /// hash-thread chip metrics.
     chip_0_temperature: Report<Option<Temperature>>,
 
+    /// Chip temperature threshold that stops the hash chain.
+    ///
+    /// Uses no `target_` prefix because nothing regulates temperature
+    /// toward this limit.
+    chip_fault: Setting<Temperature>,
+
+    /// Active thermal fault reason, or `null` while the chain may run.
+    ///
+    /// Clearing this attribute allows the hash chain to resume.
+    fault: Fault<BoardFault>,
+
     /// Core power rail regulator attributes.
     core: RegulatorAttributes,
 
@@ -242,18 +275,26 @@ impl BitaxeAttributes {
     ///
     /// Returns the attached attributes and a [`ClientRequest`] handle
     /// for applying client voltage bounds to `regulator`.
+    ///
+    /// The fault-clear validator rejects clears while the chip diode
+    /// reads at or above `chip_fault`. Because a thermal stop asserts
+    /// reset and the diode cannot be read in reset, the check only
+    /// blocks clears when a reading is still available.
     fn attach(board: BoardAttributes, regulator: &Regulator) -> (Self, ClientRequest) {
         let sys = board.cursor().clone();
+        let thread = sys.child("threads").child("0");
         let (core, client_request) =
             RegulatorAttributes::attach(&sys.child("regulators").child("core"), regulator);
+        let chip_0_temperature = thread.child("chips").child("0").report("temperature", None);
+        let chip_fault = fault_temperature(&thread, "chip_temperature_fault", CHIP_FAULT);
 
         let attributes = Self {
-            chip_0_temperature: sys
-                .child("threads")
-                .child("0")
-                .child("chips")
-                .child("0")
-                .report("temperature", None),
+            fault: sys.fault_checked("fault", &board.status, {
+                let (chip, chip_fault) = (chip_0_temperature.clone(), chip_fault.clone());
+                move || cool_enough(CHIP_0, chip.get(), chip_fault.get())
+            }),
+            chip_0_temperature,
+            chip_fault,
             core,
             fan: FanAttributes::attach(&sys.child("fans").child("0")),
             board,
@@ -275,7 +316,6 @@ struct BitaxeDevice {
     tps546: Arc<Mutex<Tps546<BitaxeRawI2c>>>,
     regulator: Regulator,
     reset_line: BitaxeResetLine,
-    serial_number: Option<String>,
 }
 
 impl BitaxeDevice {
@@ -285,6 +325,7 @@ impl BitaxeDevice {
 
         debug!(
             serial = ?device.serial_number,
+            firmware = %firmware,
             control = %serial_ports[0],
             data = %serial_ports[1],
             "Opening Bitaxe Gamma serial ports"
@@ -325,7 +366,7 @@ impl BitaxeDevice {
 
         let reset_line = BitaxeResetLine {
             nrst_pin: reset_pin,
-            released_since: Arc::new(StdMutex::new(None)),
+            released_since: Arc::new(parking_lot::Mutex::new(None)),
         };
 
         Ok(Self {
@@ -335,7 +376,6 @@ impl BitaxeDevice {
             tps546,
             regulator,
             reset_line,
-            serial_number: device.serial_number.clone(),
         })
     }
 
@@ -343,17 +383,15 @@ impl BitaxeDevice {
     fn spawn_monitor(
         &self,
         attrs: BitaxeAttributes,
-        thread_shutdown: watch::Sender<()>,
+        latch: FaultLatch,
         cancel: CancellationToken,
     ) -> JoinHandle<()> {
         let monitor = BitaxeMonitor {
             emc2101: self.emc2101.clone(),
             tps546: self.tps546.clone(),
-            regulator: self.regulator.clone(),
             attrs,
-            thread_shutdown,
-            board_serial: self.serial_number.clone(),
-            bad_thermal_count: 0,
+            latch,
+            bad_passes: BadPasses::default(),
             reset_line: self.reset_line.clone(),
         };
         tokio::spawn(monitor.run(cancel))
@@ -369,20 +407,16 @@ struct BitaxeMonitor {
     /// Core rail regulator handle used for telemetry reads.
     tps546: Arc<Mutex<Tps546<BitaxeRawI2c>>>,
 
-    /// The core rail's regulator, which the shutdown turns off.
-    regulator: Regulator,
-
     /// Board systree attributes for publishing telemetry and reading
     /// client settings.
     attrs: BitaxeAttributes,
 
-    /// Shutdown signal to the hash threads. A send requests
-    /// shutdown; a thread's exit drops its receiver.
-    thread_shutdown: watch::Sender<()>,
-    board_serial: Option<String>,
-    /// Consecutive bad thermal readings (I2C error, out-of-range, or
-    /// above emergency threshold). Triggers emergency shutdown.
-    bad_thermal_count: u32,
+    /// Latch coordinating thermal faults with the hash thread run
+    /// signal.
+    latch: FaultLatch,
+
+    /// Counter for consecutive bad thermal monitor passes.
+    bad_passes: BadPasses,
     reset_line: BitaxeResetLine,
 }
 
@@ -401,23 +435,22 @@ impl BitaxeMonitor {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    if let Err(e) = self.monitor_tick(&mut last_log).await {
-                        error!(error = %e, "Board monitor failed");
-                        self.shutdown().await;
-                        return;
+                    if let Some(stop) = self.monitor_tick(&mut last_log).await {
+                        self.thermal_stop(stop).await;
                     }
                 }
                 Ok(()) = fan_duty.changed() => {
                     let asked = *fan_duty.borrow_and_update();
                     self.apply_fan_duty(asked).await;
                 }
-                _ = cancel.cancelled() => {
-                    self.shutdown().await;
-                    if let Err(e) = self.emc2101.lock().await.set_fan_speed(Percent::new_clamped(25)).await {
-                        warn!("Failed to reduce fan speed: {}", e);
-                    }
-                    return;
+                _ = self.latch.cleared() => {
+                    self.bad_passes.reset();
+                    // Restore configured fan duty after thermal stop
+                    // forced full speed.
+                    let asked = *fan_duty.borrow_and_update();
+                    self.apply_fan_duty(asked).await;
                 }
+                _ = cancel.cancelled() => return,
             }
         }
     }
@@ -426,29 +459,39 @@ impl BitaxeMonitor {
     /// when unset.
     async fn apply_fan_duty(&mut self, target: Option<Ratio>) {
         let asked = target.unwrap_or(DEFAULT_FAN_DUTY);
-        let speed = Percent::new_clamped(asked.percent() as u8);
+        let speed = Percent::new_clamped(asked.percent().round() as u8);
         match self.emc2101.lock().await.set_fan_speed(speed).await {
             Ok(()) => debug!(%asked, "Fan duty set"),
             Err(e) => warn!(%asked, error = %e, "Failed to set the fan duty"),
         }
     }
 
-    /// Run one monitoring cycle. Returns `Err` on thermal emergency.
+    /// Latches a thermal stop and sets the fan to full speed.
     ///
-    /// Reads all sensors, classifies the temperature reading, publishes
-    /// telemetry, and logs a periodic summary.
+    /// Only forces full speed on the transition into the faulted state
+    /// so subsequent faulted ticks do not overwrite a client fan
+    /// setting or repeat I2C writes. Full speed remains active until a
+    /// client writes a new fan duty or clears the fault.
+    async fn thermal_stop(&mut self, stop: ThermalStop) {
+        if !self.latch.stop(stop) {
+            return;
+        }
+        if let Err(e) = self.emc2101.lock().await.set_fan_speed(Percent::FULL).await {
+            error!("Failed to set fan speed: {}", e);
+        }
+    }
+
+    /// Runs one monitoring pass and returns any triggered thermal stop.
     ///
-    /// Temperature readings fall into four categories:
-    /// - I2C errors or diode faults: no temperature available.
-    /// - Out of plausible range (outside 0..120 C): implausible,
-    ///   treated as a bad reading.
-    /// - Above the emergency threshold: valid but dangerous.
-    /// - Normal: valid and safe, resets the bad-reading counter.
+    /// Reads all sensors, publishes readings to the systree, and logs
+    /// a periodic summary. Monitoring continues while faulted so
+    /// systree values stay current with the chain off.
     ///
-    /// Any category except normal increments a consecutive
-    /// bad-reading counter. After BAD_READING_LIMIT consecutive
-    /// bad readings, the board shuts down.
-    async fn monitor_tick(&mut self, last_log: &mut Instant) -> Result<()> {
+    /// The ASIC diode reports a temperature only after settling and
+    /// only within 0--120 C. Failed or out-of-range reads publish
+    /// `null`. While the board is not faulted, [`judge_pass`]
+    /// evaluates the reading for a thermal stop.
+    async fn monitor_tick(&mut self, last_log: &mut Instant) -> Option<ThermalStop> {
         // Read all sensors in one pass
         let (raw_temp, fan_percent, fan_rpm) = {
             let mut fan = self.emc2101.lock().await;
@@ -463,8 +506,6 @@ impl BitaxeMonitor {
 
         const EXPECTED_MIN_C: f32 = 0.0;
         const EXPECTED_MAX_C: f32 = 120.0;
-        const EMERGENCY_TEMP_C: f32 = 80.0;
-        const BAD_READING_LIMIT: u32 = 3;
         // The EMC2101 measures temperature via a diode on the ASIC
         // die. When the ASIC comes out of reset, the resulting
         // electrical transient corrupts the first few ADC conversions.
@@ -473,36 +514,20 @@ impl BitaxeMonitor {
         let diode_ready = self
             .reset_line
             .released_since()
-            .context("failed to read reset line state")?
             .is_some_and(|since| since.elapsed() >= DIODE_SETTLE);
         let asic_temp = if diode_ready {
             match raw_temp {
                 Ok(t) if !(EXPECTED_MIN_C..=EXPECTED_MAX_C).contains(&t) => {
-                    self.bad_thermal_count += 1;
                     trace!(temp_c = t, "Discarding out-of-range temperature reading");
                     None
                 }
-                Ok(t) if t >= EMERGENCY_TEMP_C => {
-                    self.bad_thermal_count += 1;
-                    warn!(
-                        temp_c = t,
-                        consecutive = self.bad_thermal_count,
-                        "Temperature above emergency threshold"
-                    );
-                    Some(t)
-                }
-                Ok(t) => {
-                    self.bad_thermal_count = 0;
-                    Some(t)
-                }
+                Ok(t) => Some(t),
                 Err(e) => {
-                    self.bad_thermal_count += 1;
                     warn!("Temperature read failed: {}", e);
                     None
                 }
             }
         } else {
-            self.bad_thermal_count = 0;
             None
         };
 
@@ -523,29 +548,23 @@ impl BitaxeMonitor {
             );
         }
 
-        // Without reliable temperature readings we cannot operate
-        // safely. Shut down the board.
-        if self.bad_thermal_count >= BAD_READING_LIMIT {
-            error!(
-                consecutive = self.bad_thermal_count,
-                "THERMAL EMERGENCY: shutting down board"
-            );
-            if let Err(e) = self.emc2101.lock().await.set_fan_speed(Percent::FULL).await {
-                error!("Failed to set fan speed: {}", e);
-            }
-            bail!(
-                "thermal emergency after {} consecutive bad readings",
-                self.bad_thermal_count
-            );
-        }
+        let found = if self.latch.is_faulted() {
+            None
+        } else {
+            judge_pass(
+                &mut self.bad_passes,
+                diode_ready,
+                asic_temp.map(Temperature::from_celsius),
+                self.attrs.chip_fault.get(),
+            )
+        };
 
         // Periodic log
         const LOG_INTERVAL: Duration = Duration::from_secs(30);
         if last_log.elapsed() >= LOG_INTERVAL {
             *last_log = Instant::now();
             info!(
-                board = MODEL.name,
-                serial = ?self.board_serial,
+                board = %self.attrs.board.key(),
                 asic_temp_c = ?asic_temp,
                 fan_percent = ?fan_percent,
                 fan_rpm = ?fan_rpm,
@@ -558,33 +577,31 @@ impl BitaxeMonitor {
             );
         }
 
-        Ok(())
+        found
     }
+}
 
-    async fn shutdown(&mut self) {
-        // The thread drops its shutdown receiver on exit, after
-        // disabling the chain, so closed() means it has finished.
-        // A failed send means it is already gone.
-        const THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
-        let _ = self.thread_shutdown.send(());
-        if time::timeout(THREAD_EXIT_TIMEOUT, self.thread_shutdown.closed())
-            .await
-            .is_err()
-        {
-            warn!("Timed out waiting for thread to exit");
-        }
-
-        if let Err(e) = self.reset_line.assert().await {
-            warn!("Failed to hold chips in reset: {}", e);
-        }
-
-        // Through the regulator and not the chip, so the regulator
-        // knows that the output is off
-        match self.regulator.force_disable().await {
-            Ok(()) => debug!("Core voltage turned off"),
-            Err(e) => warn!("Failed to disable output: {e}"),
-        }
-    }
+/// Evaluates a monitor pass and returns a thermal stop if required.
+///
+/// `chip` is the diode temperature, or `None` when the read failed or
+/// fell outside the plausible range. A pass is bad when `chip` is at
+/// or above `chip_fault`, or when `chip` is `None`. Because each pass
+/// takes a single unaveraged conversion, [`BadPasses`] requires
+/// consecutive bad passes before returning a stop. Passes taken while
+/// `diode_ready` is false (chip in reset or settling) reset the count.
+fn judge_pass(
+    bad_passes: &mut BadPasses,
+    diode_ready: bool,
+    chip: Option<Temperature>,
+    chip_fault: Temperature,
+) -> Option<ThermalStop> {
+    let bad = match chip {
+        _ if !diode_ready => None,
+        Some(chip) if chip >= chip_fault => Some(ThermalStop::over(CHIP_0, chip, chip_fault)),
+        Some(_) => None,
+        None => Some(ThermalStop::unknown(CHIP_0, chip_fault)),
+    };
+    bad_passes.count(bad)
 }
 
 async fn init_fan_controller(i2c: BitaxeRawI2c) -> Result<Emc2101<BitaxeRawI2c>> {
@@ -604,15 +621,10 @@ async fn init_fan_controller(i2c: BitaxeRawI2c) -> Result<Emc2101<BitaxeRawI2c>>
     Ok(fan)
 }
 
-/// Returns what the core rail's regulator can do on this board.
-///
-/// The timing is the regulator chip's configuration, and the range
-/// is the board's limits, which are narrower than the chip's.
+/// Returns the core rail regulator constraints derived from the
+/// TPS546 configuration.
 fn core_rail_constraints() -> Constraints {
-    Constraints {
-        voltage: CORE_VOLTAGE_LIMITS,
-        ..power_controller_config().constraints()
-    }
+    power_controller_config().constraints()
 }
 
 /// Returns the TPS546 configuration for the core power rail.
@@ -628,8 +640,8 @@ fn power_controller_config() -> Tps546Config {
         vin_ov_fault_response: 0xB7,
 
         vout_scale_loop: 0.25,
-        vout_min: Voltage::from_volts(1.0),
-        vout_max: Voltage::from_volts(2.0),
+        vout_min: *CORE_VOLTAGE_LIMITS.start(),
+        vout_max: *CORE_VOLTAGE_LIMITS.end(),
         vout_command: Voltage::from_volts(1.15),
         // Chip hardware default
         vout_transition_rate: 1.0,
@@ -640,8 +652,8 @@ fn power_controller_config() -> Tps546Config {
         vout_margin_low: Ratio::from_factor(0.90),
         vout_uv_warn_limit: Ratio::from_factor(0.90),
         vout_uv_fault_limit: Ratio::from_factor(0.75),
-        vout_ov_fault_response: None,
-        vout_uv_fault_response: None,
+        vout_ov_fault_response: Some(0xB7),
+        vout_uv_fault_response: Some(0xB7),
 
         iout_oc_warn_limit: 25.0,
         iout_oc_fault_limit: 30.0,
@@ -672,14 +684,6 @@ async fn init_power_controller(i2c: BitaxeRawI2c) -> Result<Tps546<BitaxeRawI2c>
         .init()
         .await
         .context("power controller init failed")?;
-
-    time::sleep(Duration::from_millis(100)).await;
-
-    const DEFAULT_VOUT: Voltage = Voltage::from_volts(1.15);
-    tps546
-        .set_vout_target(DEFAULT_VOUT)
-        .await
-        .context("failed to set core voltage target")?;
     tps546
         .clear_faults()
         .await
@@ -697,17 +701,14 @@ async fn init_power_controller(i2c: BitaxeRawI2c) -> Result<Tps546<BitaxeRawI2c>
 #[derive(Clone)]
 struct BitaxeResetLine {
     nrst_pin: BitaxeRawGpioPin,
-    released_since: Arc<StdMutex<Option<Instant>>>,
+    released_since: Arc<parking_lot::Mutex<Option<Instant>>>,
 }
 
 impl BitaxeResetLine {
     /// When reset was last released, or `None` while reset is
     /// asserted. Safe to call from another task.
-    fn released_since(&self) -> Result<Option<Instant>> {
-        self.released_since
-            .lock()
-            .map(|guard| *guard)
-            .map_err(|_| anyhow!("reset line state lock poisoned"))
+    fn released_since(&self) -> Option<Instant> {
+        *self.released_since.lock()
     }
 }
 
@@ -718,10 +719,7 @@ impl ResetLine for BitaxeResetLine {
             .write(PinValue::Low)
             .await
             .map_err(|e| anyhow!("failed to assert reset: {}", e))?;
-        *self
-            .released_since
-            .lock()
-            .map_err(|_| anyhow!("reset line state lock poisoned"))? = None;
+        *self.released_since.lock() = None;
         Ok(())
     }
 
@@ -730,18 +728,20 @@ impl ResetLine for BitaxeResetLine {
             .write(PinValue::High)
             .await
             .map_err(|e| anyhow!("failed to release reset: {}", e))?;
-        *self
-            .released_since
-            .lock()
-            .map_err(|_| anyhow!("reset line state lock poisoned"))? = Some(Instant::now());
+        *self.released_since.lock() = Some(Instant::now());
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::backplane::BoardRegistry;
+    use crate::board::testing::BoardInTree;
+    use crate::regulator::fake::FakeChip;
+    use crate::systree::MemberStatus;
 
     fn osmu_device(vid: u16, pid: u16, product: &str) -> UsbDeviceInfo {
         UsbDeviceInfo {
@@ -781,5 +781,414 @@ mod tests {
     fn registry_ignores_rhapd_string_on_foreign_ids() {
         let device = osmu_device(0xc0de, 0xcafe, "Bitaxe Gamma RHAP-D");
         assert!(BoardRegistry.find_descriptor(&device).is_none());
+    }
+
+    #[test]
+    fn power_controller_config_enforces_board_voltage_limits_and_fault_responses() {
+        let cfg = power_controller_config();
+        assert_eq!(cfg.vout_min, *CORE_VOLTAGE_LIMITS.start());
+        assert_eq!(cfg.vout_max, *CORE_VOLTAGE_LIMITS.end());
+        assert_eq!(cfg.vout_ov_fault_response, Some(0xB7));
+        assert_eq!(cfg.vout_uv_fault_response, Some(0xB7));
+        assert_eq!(cfg.vin_uv_warn_limit, None);
+    }
+
+    #[tokio::test]
+    async fn reset_line_tracks_assert_and_release() {
+        use crate::board::testing::FakeFirmware;
+
+        let firmware = FakeFirmware::default();
+        let channel = firmware.start();
+        let mut gpio = BitaxeRawGpioController::new(channel);
+        let mut line = BitaxeResetLine {
+            nrst_pin: gpio.pin(0).await.expect("a pin handle"),
+            released_since: Arc::new(parking_lot::Mutex::new(None)),
+        };
+
+        assert_eq!(line.released_since(), None);
+        line.release().await.expect("release succeeds");
+        assert!(line.released_since().is_some());
+        line.assert().await.expect("assert succeeds");
+        assert_eq!(line.released_since(), None);
+    }
+
+    /// Test harness pairing Bitaxe attributes with a systree and
+    /// default configuration.
+    struct Board {
+        tree: BoardInTree,
+        attrs: BitaxeAttributes,
+        _client_request: ClientRequest,
+    }
+
+    impl Board {
+        fn attach() -> Self {
+            let tree = BoardInTree::attach(MODEL);
+            let regulator = Regulator::new(Box::new(FakeChip::default()), core_rail_constraints());
+            let (attrs, client_request) = BitaxeAttributes::attach(tree.board.clone(), &regulator);
+            Self {
+                tree,
+                attrs,
+                _client_request: client_request,
+            }
+        }
+
+        /// Publishes a chip temperature and raises an over-temperature
+        /// fault.
+        fn stop_with_chip_at(&self, degrees: f32) {
+            let mut stopped = self.attrs.write();
+            let chip = Some(Temperature::from_celsius(degrees));
+            stopped.set(&self.attrs.chip_0_temperature, chip);
+            stopped.raise(&self.attrs.fault, BoardFault::OverTemperature);
+        }
+
+        /// Publishes a chip temperature reading to the systree.
+        fn publish_chip(&self, degrees: f32) {
+            let chip = Some(Temperature::from_celsius(degrees));
+            self.attrs.write().set(&self.attrs.chip_0_temperature, chip);
+        }
+
+        /// Returns the board's active fault and presence status.
+        fn state(&self) -> (Option<BoardFault>, MemberStatus) {
+            (self.attrs.fault.get(), self.attrs.board.status.get())
+        }
+    }
+
+    #[test]
+    fn a_clear_is_refused_while_the_chip_reads_at_the_fault_temperature_in_effect() {
+        let board = Board::attach();
+        board
+            .tree
+            .store(&[("threads/0/chip_temperature_fault_c", json!(60.0))])
+            .expect("a lower fault temperature");
+        board.stop_with_chip_at(60.0);
+
+        let reason = board
+            .tree
+            .clear()
+            .expect_err("a chip at its fault temperature");
+
+        assert!(reason.contains("chip 0 reads 60.0 C"), "{reason}");
+        assert_eq!(
+            board.state(),
+            (Some(BoardFault::OverTemperature), MemberStatus::Faulted)
+        );
+
+        board.publish_chip(59.5);
+        board
+            .tree
+            .clear()
+            .expect("a chip under its fault temperature");
+        assert_eq!(board.state(), (None, MemberStatus::Present));
+    }
+
+    /// Runs a sequence of `(diode_ready, chip_temp_c)` passes through
+    /// [`judge_pass`].
+    fn judge(run: &[(bool, Option<f32>)]) -> Vec<Option<ThermalStop>> {
+        let mut bad_passes = BadPasses::default();
+        run.iter()
+            .map(|(diode_ready, chip)| {
+                let chip = chip.map(Temperature::from_celsius);
+                judge_pass(&mut bad_passes, *diode_ready, chip, CHIP_FAULT)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_chip_at_its_fault_temperature_stops_the_board_on_the_third_pass() {
+        let hot = (true, Some(CHIP_FAULT.as_degrees_c()));
+
+        let found = judge(&[hot; 3]);
+
+        let stop = ThermalStop::over(CHIP_0, CHIP_FAULT, CHIP_FAULT);
+        assert_eq!(found, [None, None, Some(stop)]);
+    }
+
+    #[test]
+    fn a_chip_that_does_not_read_stops_the_board_on_the_third_pass() {
+        let unread = (true, None);
+
+        let found = judge(&[unread; 3]);
+
+        let stop = ThermalStop::unknown(CHIP_0, CHIP_FAULT);
+        assert_eq!(found, [None, None, Some(stop)]);
+    }
+
+    #[test]
+    fn nothing_counts_while_the_diode_is_not_ready() {
+        let hot = Some(CHIP_FAULT.as_degrees_c() + 1.0);
+
+        let found = judge(&[(false, None), (false, hot), (false, None), (false, hot)]);
+        assert_eq!(found, [None; 4]);
+
+        // A pass while the diode is not ready resets the consecutive
+        // bad-pass count.
+        let found = judge(&[(true, hot), (true, hot), (false, None), (true, hot)]);
+        assert_eq!(found, [None; 4]);
+    }
+
+    /// Monitor task tests backed by [`FakeFirmware`].
+    mod monitor {
+        use std::time::Duration;
+
+        use serde_json::Value;
+
+        use super::*;
+        use crate::asic::bm13xx::peripherals::RunSignal;
+        use crate::board::testing::FakeFirmware;
+        use crate::peripheral::emc2101::DEFAULT_ADDRESS as EMC2101;
+
+        /// EMC2101 external temperature high-byte register.
+        const EXTERNAL_TEMP_HIGH: u8 = 0x01;
+        const EXTERNAL_TEMP_LOW: u8 = 0x10;
+        const FAN_SETTING: u8 = 0x4C;
+
+        /// Running Bitaxe monitor backed by simulated firmware with a
+        /// settled ASIC diode.
+        struct Monitored {
+            tree: BoardInTree,
+            firmware: FakeFirmware,
+            run_signal: watch::Receiver<RunSignal>,
+            cancel: CancellationToken,
+            task: JoinHandle<()>,
+            _client_request: ClientRequest,
+        }
+
+        impl Monitored {
+            /// Starts the monitor with the given chip temperature and
+            /// fan duty setting.
+            ///
+            /// When `stop_first` is `Some`, latches that thermal stop
+            /// before starting the monitor task.
+            async fn start(
+                degrees: u8,
+                duty_percent: f64,
+                stop_first: Option<ThermalStop>,
+            ) -> Self {
+                let firmware = FakeFirmware::default();
+                firmware.set(EMC2101, EXTERNAL_TEMP_HIGH, &[degrees]);
+                firmware.set(EMC2101, EXTERNAL_TEMP_LOW, &[0]);
+                let channel = firmware.start();
+
+                let tree = BoardInTree::attach(MODEL);
+                let regulator =
+                    Regulator::new(Box::new(FakeChip::default()), core_rail_constraints());
+                let (attrs, client_request) =
+                    BitaxeAttributes::attach(tree.board.clone(), &regulator);
+                tree.store(&[("fans/0/target_duty_percent", json!(duty_percent))])
+                    .expect("a fan duty");
+                let (latch, run_signal) = FaultLatch::new(tree.board.clone(), attrs.fault.clone());
+                if let Some(stop) = stop_first {
+                    latch.stop(stop);
+                }
+
+                let i2c = BitaxeRawI2c::new(channel.clone());
+                let mut gpio = BitaxeRawGpioController::new(channel);
+                let released = Instant::now() - Duration::from_secs(1);
+                let monitor = BitaxeMonitor {
+                    emc2101: Arc::new(Mutex::new(Emc2101::new(
+                        i2c.clone(),
+                        Emc2101Config {
+                            diode_calibration: DiodeCalibration::Uncalibrated,
+                        },
+                    ))),
+                    tps546: Arc::new(Mutex::new(Tps546::new(i2c, power_controller_config()))),
+                    attrs,
+                    latch,
+                    bad_passes: BadPasses::default(),
+                    reset_line: BitaxeResetLine {
+                        nrst_pin: gpio.pin(0).await.expect("a pin handle"),
+                        released_since: Arc::new(parking_lot::Mutex::new(Some(released))),
+                    },
+                };
+                let cancel = CancellationToken::new();
+                let task = tokio::spawn(monitor.run(cancel.clone()));
+
+                Self {
+                    tree,
+                    firmware,
+                    run_signal,
+                    cancel,
+                    task,
+                    _client_request: client_request,
+                }
+            }
+
+            /// Sets the chip temperature returned by the simulated
+            /// EMC2101.
+            fn chip_reads(&self, degrees: u8) {
+                self.firmware.set(EMC2101, EXTERNAL_TEMP_HIGH, &[degrees]);
+            }
+
+            /// Waits until the systree value at `name` equals `value`.
+            async fn until(&self, name: &str, value: Value) {
+                self.wait_for(&format!("{name} to read {value}"), |monitored| {
+                    monitored.tree.read(name) == value
+                })
+                .await;
+            }
+
+            /// Waits until the monitor has written the fan duty
+            /// `count` times.
+            async fn until_fan_writes(&self, count: usize) {
+                self.wait_for(&format!("{count} fan writes"), |monitored| {
+                    monitored.fan_writes().len() >= count
+                })
+                .await;
+            }
+
+            async fn wait_for(&self, what: &str, done: impl Fn(&Self) -> bool) {
+                let waited = time::timeout(Duration::from_secs(60), async {
+                    while !done(self) {
+                        time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await;
+                assert!(waited.is_ok(), "waited in vain for {what}");
+            }
+
+            /// Returns the fan duty register bytes written by the
+            /// monitor, in order.
+            fn fan_writes(&self) -> Vec<u8> {
+                let writes = self.firmware.writes_to(EMC2101, FAN_SETTING);
+                writes.iter().map(|bytes| bytes[0]).collect()
+            }
+
+            /// Cancels and joins the monitor task.
+            async fn end(self) {
+                self.cancel.cancel();
+                self.task.await.expect("the monitor ends");
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_fan_runs_at_full_at_a_stop_and_at_its_setting_after_a_clear() {
+            let hot = CHIP_FAULT.as_degrees_c() as u8 + 10;
+            let monitored = Monitored::start(hot, 40.0, None).await;
+
+            monitored.until("fault", json!("over_temperature")).await;
+            monitored.until_fan_writes(2).await;
+            let writes = monitored.fan_writes();
+            let (setting, at_stop) = (writes[0], writes[1]);
+            assert!(at_stop > setting, "{writes:?}");
+
+            let cool = CHIP_FAULT.as_degrees_c() as u8 - 20;
+            monitored.chip_reads(cool);
+            monitored
+                .until("threads/0/chips/0/temperature_c", json!(f64::from(cool)))
+                .await;
+            monitored
+                .tree
+                .clear()
+                .expect("a chip under its fault temperature");
+            monitored.until_fan_writes(3).await;
+
+            let writes = monitored.fan_writes();
+            assert_eq!(writes, [setting, at_stop, setting]);
+            monitored.end().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_pass_while_faulted_publishes_its_readings_and_keeps_the_first_reason() {
+            let unread = ThermalStop::unknown(CHIP_0, CHIP_FAULT);
+            let hot = CHIP_FAULT.as_degrees_c() as u8 + 10;
+            let monitored = Monitored::start(hot, 40.0, Some(unread)).await;
+
+            monitored
+                .until("threads/0/chips/0/temperature_c", json!(f64::from(hot)))
+                .await;
+            // Advance past three 2 s monitor passes.
+            time::sleep(Duration::from_secs(10)).await;
+
+            assert_eq!(monitored.tree.read("fault"), json!("temperature_unknown"));
+            assert_eq!(*monitored.run_signal.borrow(), RunSignal::Stop);
+            monitored.end().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn repeated_faulted_ticks_do_not_override_client_fan_duty() {
+            let hot = CHIP_FAULT.as_degrees_c() as u8 + 10;
+            let monitored = Monitored::start(hot, 40.0, None).await;
+
+            // Wait for the initial stop (writes 40% then 100%).
+            monitored.until("fault", json!("over_temperature")).await;
+            monitored.until_fan_writes(2).await;
+
+            // Client adjusts fan duty while faulted.
+            monitored
+                .tree
+                .store(&[("fans/0/target_duty_percent", json!(55.0))])
+                .expect("client fan duty");
+            monitored.until_fan_writes(3).await;
+            let writes_after_client = monitored.fan_writes();
+            let client_pwm = *writes_after_client.last().unwrap();
+
+            // Additional hot ticks while faulted must not rewrite full
+            // fan speed.
+            time::sleep(Duration::from_secs(12)).await;
+
+            let writes = monitored.fan_writes();
+            assert_eq!(
+                writes.len(),
+                3,
+                "faulted ticks must not rewrite fan duty: {writes:?}"
+            );
+            assert_eq!(writes[2], client_pwm);
+            monitored.end().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn clearing_fault_resets_bad_passes_after_hot_faulted_ticks() {
+            let unread = ThermalStop::unknown(CHIP_0, CHIP_FAULT);
+            let hot = CHIP_FAULT.as_degrees_c() as u8 + 10;
+            let cool = CHIP_FAULT.as_degrees_c() as u8 - 20;
+            let monitored = Monitored::start(hot, 40.0, Some(unread)).await;
+
+            // Let several hot ticks run while faulted. They must not
+            // accumulate bad passes.
+            monitored
+                .until("threads/0/chips/0/temperature_c", json!(f64::from(hot)))
+                .await;
+            time::sleep(Duration::from_secs(8)).await;
+
+            // Cool down, wait for reading to update, and clear fault.
+            monitored.chip_reads(cool);
+            monitored
+                .until("threads/0/chips/0/temperature_c", json!(f64::from(cool)))
+                .await;
+            monitored.tree.clear().expect("clear when cool");
+            monitored
+                .wait_for("run signal to resume", |m| {
+                    *m.run_signal.borrow() == RunSignal::Run
+                })
+                .await;
+
+            // A single hot pass must not immediately re-trip because
+            // three consecutive bad passes are required.
+            monitored.chip_reads(hot);
+            monitored
+                .until("threads/0/chips/0/temperature_c", json!(f64::from(hot)))
+                .await;
+            assert_eq!(monitored.tree.read("fault"), json!(null));
+            assert_eq!(*monitored.run_signal.borrow(), RunSignal::Run);
+            monitored.end().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn fan_duty_rounds_to_nearest_percent() {
+            let cool = CHIP_FAULT.as_degrees_c() as u8 - 20;
+            let monitored = Monitored::start(cool, 50.0, None).await;
+            monitored.until_fan_writes(1).await;
+            let pwm_50 = monitored.fan_writes()[0];
+
+            monitored
+                .tree
+                .store(&[("fans/0/target_duty_percent", json!(49.6))])
+                .expect("fractional fan duty");
+            monitored.until_fan_writes(2).await;
+            let pwm_49_6 = monitored.fan_writes()[1];
+
+            assert_eq!(pwm_49_6, pwm_50, "49.6% should round to 50%, not truncate");
+            monitored.end().await;
+        }
     }
 }
