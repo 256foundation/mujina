@@ -165,6 +165,8 @@ pub struct Tps546<I2C> {
     config: Tps546Config,
     /// Cached VOUT_MODE value to avoid redundant reads
     cached_vout_mode: Option<u8>,
+    /// Whether the configuration has been written to the chip.
+    configured: bool,
 }
 
 impl<I2C: I2c> Tps546<I2C> {
@@ -174,7 +176,16 @@ impl<I2C: I2c> Tps546<I2C> {
             i2c,
             config,
             cached_vout_mode: None,
+            configured: false,
         }
+    }
+
+    /// Returns whether the configuration has reached the chip.
+    ///
+    /// False until `init` succeeds. While the chip's input supply is
+    /// off, the chip does not answer and `init` fails.
+    pub fn is_configured(&self) -> bool {
+        self.configured
     }
 
     /// Initialize the TPS546
@@ -243,6 +254,7 @@ impl<I2C: I2c> Tps546<I2C> {
             );
         }
 
+        self.configured = true;
         Ok(())
     }
 
@@ -1595,28 +1607,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn init_leaves_the_power_stage_alone_without_tuning() {
-        let mut tps = Tps546::new(init_table(), config());
-
-        tps.init().await.expect("init against the mock");
-
-        for command in [
-            PmbusCommand::CompensationConfig,
-            PmbusCommand::PowerStageConfig,
-            PmbusCommand::TelemetryConfig,
-            PmbusCommand::IoutCalGain,
-            PmbusCommand::IoutCalOffset,
-            PmbusCommand::VoutOvFaultResponse,
-            PmbusCommand::VoutUvFaultResponse,
-        ] {
-            assert!(
-                tps.i2c.writes_of(command).is_empty(),
-                "{command:?} written without tuning"
-            );
-        }
-    }
-
     /// Returns telemetry registers with the given status registers.
     ///
     /// Simulates a 12 V input and a 1.25 V output at 10 A.
@@ -1667,6 +1657,36 @@ mod tests {
         assert_eq!(tps.i2c.writes_of(PmbusCommand::ClearFaults).len(), 1);
         assert_eq!(readings.voltage, Some(Voltage::from_volts(1.25)));
     }
+
+    #[tokio::test]
+    async fn init_marks_the_regulator_configured() {
+        let mut tps = Tps546::new(init_table(), config());
+        tps.init().await.expect("init against the mock");
+        assert!(tps.is_configured());
+    }
+
+    #[tokio::test]
+    async fn init_leaves_the_power_stage_alone_without_tuning() {
+        let mut tps = Tps546::new(init_table(), config());
+
+        tps.init().await.expect("init against the mock");
+
+        for command in [
+            PmbusCommand::CompensationConfig,
+            PmbusCommand::PowerStageConfig,
+            PmbusCommand::TelemetryConfig,
+            PmbusCommand::IoutCalGain,
+            PmbusCommand::IoutCalOffset,
+            PmbusCommand::VoutOvFaultResponse,
+            PmbusCommand::VoutUvFaultResponse,
+        ] {
+            assert!(
+                tps.i2c.writes_of(command).is_empty(),
+                "{command:?} written without tuning"
+            );
+        }
+    }
+
     /// STATUS_WORD with only PGOOD and OFF set, as the chip reports
     /// it while the output is commanded off and no fault is latched.
     const OFF_STATUS: [u8; 2] = [0x40, 0x08];
