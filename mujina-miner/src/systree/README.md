@@ -28,9 +28,9 @@ a literal `~` escapes as `~0`. A trailing slash adds an empty segment,
 so `/boards/` is distinct from `/boards`.
 
 Under `/api/v0`, the URL path is the JSON Pointer into the systree.
-Collections such as `/boards/<key>/...` live in the tree today.
-`/miner` and `/sources` still answer at their own routes until their
-fields move into the tree.
+Root settings such as `/target_power_fraction` and collections such as
+`/boards/<key>/...` live in the tree today. `/miner` and `/sources`
+still answer at their own routes until their fields move into the tree.
 
 Branches such as `/boards/<key>/threads/0` exist because attributes lie
 beneath them. Collections (`/boards`) and collection members
@@ -47,15 +47,16 @@ YAML configuration files mirror the same tree. Each mapping key is one
 path segment, and each scalar is the value at that path:
 
 ```yaml
+target_power_fraction: 0.8
 boards:
   bitaxe-gamma-e2f56f9b:
-    fans:
-      "0":
-        target_duty_percent: 60
-  cpu-miner-*:
+    regulators:
+      core:
+        target_max_voltage_v: 1.2
+  emberone-00-*:
     threads:
       "*":
-        target_duty_percent: 50
+        target_power_fraction: 0.75
 ```
 
 ### Reports and settings
@@ -67,8 +68,9 @@ Three kinds of leaf attributes exist in the tree:
     client write to a report fails with 400. Sensor reports are often
     nullable; `null` means the read failed or no sensor is present.
 - **Settings** are writable configuration attributes, such as
-    `target_duty_percent`. Nullable settings use `null` to mean the
-    value is unset and the daemon decides. Writing `null` is an
+    `target_duty_percent`, `target_power_fraction`, and
+    `chip_temperature_fault_c`. Nullable settings use `null` to mean
+    the value is unset and the daemon decides. Writing `null` is an
     explicit value, not an absence.
 - **Faults** are latched failure reasons raised by the daemon and
     cleared by a client write of `null` (see [Latched faults]).
@@ -148,8 +150,8 @@ character classes are not wildcard syntax.
     matches that setting on all threads of all boards.
 - A `*` beside literal characters matches any run of zero or more
     characters within that one segment.
-    `/boards/cpu-miner-*/threads/*/target_duty_percent` matches only
-    CPU miner boards.
+    `/boards/emberone-00-*/threads/*/target_power_fraction` matches
+    only EmberOne boards.
 
 Layer precedence always outranks selector specificity. A wildcard entry
 in a higher layer overrides an exact path in a lower layer. Within a
@@ -433,10 +435,14 @@ let tree = Tree::new(config.clone());
 // or config.forget(&tree, &selector).
 ```
 
-A shared helper reduces boilerplate across pair tests:
+Two shared helpers reduce boilerplate across tests:
 
 - `crate::testing::limits::attach_limits(&cursor)` attaches a
     `target_min_voltage_v` / `target_max_voltage_v` pair with
     `in_order` validation for testing pair constraints.
+- `board::testing::BoardInTree` (internal to the `board` module)
+    combines `Configuration::load(Location::Defaults)`, `Tree::new`,
+    and `BoardAttributes::attach` with `store`, `clear`, and `read`
+    helpers for board-level tests.
 
 [Latched faults]: #latched-faults
