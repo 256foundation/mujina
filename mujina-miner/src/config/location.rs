@@ -7,6 +7,8 @@
 //! the flags that select them are not built yet.
 
 use std::env;
+use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::tracing::prelude::*;
@@ -50,19 +52,39 @@ pub enum Location {
 
 impl Location {
     /// Returns the first location that resolves.
+    ///
+    /// Empty environment variables are treated as unset.
     pub fn discover() -> Self {
-        if let Some(file) = env::var_os(CONFIG_FILE) {
-            return Self::File(PathBuf::from(file));
-        }
-        if let Some(directory) = env::var_os(DIR) {
-            return Self::Directory(PathBuf::from(directory));
-        }
-        match env::current_dir() {
-            Ok(working) => Self::walk_up(&working),
+        let working = match env::current_dir() {
+            Ok(working) => Some(working),
             Err(e) => {
                 warn!(error = %e, "cannot read the working directory");
-                Self::Defaults
+                None
             }
+        };
+        Self::discover_from(
+            env::var_os(CONFIG_FILE),
+            env::var_os(DIR),
+            working.as_deref(),
+        )
+    }
+
+    /// Resolves a location from explicit environment values and a
+    /// working directory.
+    fn discover_from(
+        config_file: Option<OsString>,
+        dir: Option<OsString>,
+        working: Option<&Path>,
+    ) -> Self {
+        if let Some(file) = config_file.filter(|value| !value.is_empty()) {
+            return Self::File(PathBuf::from(file));
+        }
+        if let Some(directory) = dir.filter(|value| !value.is_empty()) {
+            return Self::Directory(PathBuf::from(directory));
+        }
+        match working {
+            Some(working) => Self::walk_up(working),
+            None => Self::Defaults,
         }
     }
 
@@ -92,12 +114,14 @@ impl Location {
     ///
     /// The main file comes first and the drop-ins follow in lexical
     /// order, so a later file overrides an earlier one, which is
-    /// systemd's drop-in convention.
-    pub fn files(&self) -> Vec<PathBuf> {
+    /// systemd's drop-in convention. An absent `config.d/` directory
+    /// yields no drop-ins; any other error reading `config.d/` is
+    /// returned to the caller.
+    pub fn files(&self) -> io::Result<Vec<PathBuf>> {
         let directory = match self {
-            Self::File(file) => return vec![file.clone()],
+            Self::File(file) => return Ok(vec![file.clone()]),
             Self::Directory(directory) => directory,
-            Self::Defaults => return Vec::new(),
+            Self::Defaults => return Ok(Vec::new()),
         };
 
         let mut files = Vec::new();
@@ -106,18 +130,23 @@ impl Location {
             files.push(main);
         }
 
-        let Ok(entries) = directory.join(DROP_IN).read_dir() else {
-            return files;
+        let entries = match directory.join(DROP_IN).read_dir() {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(files),
+            Err(e) => return Err(e),
         };
-        let mut drop_ins: Vec<_> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|kind| kind == "yaml"))
-            .collect();
+
+        let mut drop_ins = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some_and(|kind| kind == "yaml") {
+                drop_ins.push(path);
+            }
+        }
         drop_ins.sort();
         files.extend(drop_ins);
 
-        files
+        Ok(files)
     }
 
     /// Returns the file the daemon saves a client's writes into.
@@ -145,19 +174,35 @@ impl Location {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    fn scratch_dir() -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mujina-location-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
 
     #[test]
     fn a_single_file_saves_nothing() {
         let location = Location::File(PathBuf::from("/tmp/one.yaml"));
 
-        assert_eq!(location.files(), vec![PathBuf::from("/tmp/one.yaml")]);
+        assert_eq!(
+            location.files().expect("single file"),
+            vec![PathBuf::from("/tmp/one.yaml")]
+        );
         assert_eq!(location.saved(), None);
     }
 
     #[test]
     fn the_defaults_read_and_write_no_files() {
-        assert!(Location::Defaults.files().is_empty());
+        assert!(Location::Defaults.files().expect("defaults").is_empty());
         assert_eq!(Location::Defaults.saved(), None);
     }
 
@@ -169,5 +214,45 @@ mod tests {
             location.saved(),
             Some(PathBuf::from("/etc/mujina/saved-config.yaml"))
         );
+    }
+
+    #[test]
+    fn empty_env_vars_are_treated_as_unset() {
+        let dir = scratch_dir();
+        let discovered = dir.join(DISCOVERED_DIR);
+        std::fs::create_dir_all(&discovered).expect("create .mujina");
+
+        let from_empty_both = Location::discover_from(
+            Some(OsString::from("")),
+            Some(OsString::from("")),
+            Some(&dir),
+        );
+        assert_eq!(from_empty_both, Location::Directory(discovered.clone()));
+
+        let from_empty_file = Location::discover_from(
+            Some(OsString::from("")),
+            Some(OsString::from("/etc/mujina")),
+            Some(&dir),
+        );
+        assert_eq!(
+            from_empty_file,
+            Location::Directory(PathBuf::from("/etc/mujina"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absent_drop_in_directory_is_empty_and_non_directory_errors() {
+        let dir = scratch_dir();
+        let location = Location::Directory(dir.clone());
+        assert!(location.files().expect("absent config.d").is_empty());
+
+        // A regular file where config.d belongs fails read_dir
+        // instead of silently disappearing.
+        std::fs::write(dir.join(DROP_IN), "not a directory").expect("write file");
+        assert!(location.files().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

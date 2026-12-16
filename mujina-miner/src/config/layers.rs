@@ -1,5 +1,7 @@
 //! The layers a setting's value can come from, and what is in each.
 
+use std::cmp::Ordering;
+
 use serde_json::Value;
 
 use crate::systree::{Origin, Path, Selector};
@@ -13,6 +15,12 @@ use crate::systree::{Origin, Path, Selector};
 pub struct Entry {
     selector: Selector,
     value: Value,
+    /// Whether this entry was written through the API in this run.
+    ///
+    /// Session entries live in the saved layer so selector specificity
+    /// stays consistent across restarts, while still outranking
+    /// `Origin::Environment` until restart.
+    session: bool,
 }
 
 /// One configuration layer and its entries.
@@ -29,9 +37,13 @@ pub struct Layers {
 }
 
 impl Entry {
-    /// Returns an entry naming a set of paths.
+    /// Returns a persisted or file-loaded entry for `selector`.
     pub fn new(selector: Selector, value: Value) -> Self {
-        Self { selector, value }
+        Self {
+            selector,
+            value,
+            session: false,
+        }
     }
 
     /// Returns the paths the entry applies to.
@@ -42,6 +54,11 @@ impl Entry {
     /// Returns the value the entry sets.
     pub fn value(&self) -> &Value {
         &self.value
+    }
+
+    /// Reports whether this entry was written in the current session.
+    pub fn is_session(&self) -> bool {
+        self.session
     }
 }
 
@@ -66,14 +83,32 @@ impl Layer {
 
     /// Sets one selector's value, replacing an entry with the same
     /// selector.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by layer unit tests"))]
     pub fn set(&mut self, selector: Selector, value: Value) {
+        self.set_with_session(selector, value, false);
+    }
+
+    /// Sets one selector's value as a session write, replacing an entry
+    /// with the same selector.
+    pub fn set_session(&mut self, selector: Selector, value: Value) {
+        self.set_with_session(selector, value, true);
+    }
+
+    fn set_with_session(&mut self, selector: Selector, value: Value, session: bool) {
         match self
             .entries
             .iter_mut()
             .find(|entry| entry.selector == selector)
         {
-            Some(entry) => entry.value = value,
-            None => self.entries.push(Entry::new(selector, value)),
+            Some(entry) => {
+                entry.value = value;
+                entry.session = session;
+            }
+            None => self.entries.push(Entry {
+                selector,
+                value,
+                session,
+            }),
         }
     }
 
@@ -89,17 +124,34 @@ impl Layer {
 
     /// Returns the most specific entry that matches `path`.
     ///
-    /// Between two entries equally specific the later one wins, so
-    /// a file read after another overrides it.
+    /// Identical selectors break ties in favor of the later entry, so a
+    /// drop-in file overrides an earlier file. Distinct selectors with
+    /// equal specificity break ties lexicographically by segment text,
+    /// independent of insertion or reload order.
     fn best_match(&self, path: &Path) -> Option<&Entry> {
         self.entries
             .iter()
             .filter(|entry| entry.selector.matches(path))
             .reduce(|best, entry| {
-                if best.selector.more_specific_than(&entry.selector) {
-                    best
-                } else {
+                if best.selector == entry.selector {
                     entry
+                } else {
+                    match best.selector.cmp_specificity(&entry.selector) {
+                        Ordering::Greater => best,
+                        Ordering::Less => entry,
+                        Ordering::Equal => {
+                            if best
+                                .selector
+                                .segments()
+                                .cmp(entry.selector.segments())
+                                .is_ge()
+                            {
+                                best
+                            } else {
+                                entry
+                            }
+                        }
+                    }
                 }
             })
     }
@@ -122,13 +174,43 @@ impl Layers {
     /// Walks the layers from highest to lowest and takes the first
     /// hit. Specificity decides within a layer and never across
     /// layers, so a class rule in a higher layer outranks an
-    /// instance value in a lower one.
+    /// instance value in a lower one. A session write in the saved
+    /// layer outranks `Origin::Environment` and reports `Origin::Api`,
+    /// while competing by selector specificity against persisted saved
+    /// entries so specificity stays consistent across restarts.
     pub fn resolve(&self, path: &Path) -> Option<(Value, Origin)> {
-        self.layers.iter().rev().find_map(|layer| {
-            layer
-                .best_match(path)
-                .map(|e| (e.value.clone(), layer.origin))
-        })
+        self.candidates(path).into_iter().next()
+    }
+
+    /// Returns all matching values for a path ordered from highest
+    /// precedence layer to lowest.
+    pub fn candidates(&self, path: &Path) -> Vec<(Value, Origin)> {
+        let mut session = None;
+        let mut ordered = Vec::new();
+
+        for layer in self.layers.iter().rev() {
+            if let Some(entry) = layer.best_match(path) {
+                if layer.origin == Origin::Saved && entry.is_session() {
+                    session = Some((entry.value.clone(), Origin::Api));
+                } else {
+                    ordered.push((entry.value.clone(), layer.origin));
+                }
+            }
+        }
+
+        if let Some(api_entry) = session {
+            ordered.insert(0, api_entry);
+        }
+        ordered
+    }
+
+    /// Returns the best matching value in one specific layer, if any.
+    pub fn best_match_in(&self, origin: Origin, path: &Path) -> Option<&Value> {
+        self.layers
+            .iter()
+            .find(|layer| layer.origin == origin)
+            .and_then(|layer| layer.best_match(path))
+            .map(Entry::value)
     }
 
     /// Reports whether an entry in any layer begins with a path,
@@ -363,5 +445,65 @@ mod tests {
         assert!(layers.includes(&path("/boards/x")));
         assert!(!layers.includes(&path("/boards/y-1")));
         assert!(!layers.includes(&path("/boards/x-2")));
+    }
+
+    #[test]
+    fn distinct_equal_specificity_selectors_break_ties_independently_of_order() {
+        let mut forward = layers();
+        let admin = forward.layer(Origin::Admin);
+        admin.set(selector("/boards/a*/target_voltage_v"), json!(1.1));
+        admin.set(selector("/boards/*b/target_voltage_v"), json!(1.2));
+
+        let mut reversed = layers();
+        let admin = reversed.layer(Origin::Admin);
+        admin.set(selector("/boards/*b/target_voltage_v"), json!(1.2));
+        admin.set(selector("/boards/a*/target_voltage_v"), json!(1.1));
+
+        let target = path("/boards/ab/target_voltage_v");
+        assert_eq!(forward.resolve(&target), reversed.resolve(&target));
+        assert_eq!(forward.resolve(&target), Some((json!(1.1), Origin::Admin)));
+    }
+
+    #[test]
+    fn exact_persisted_saved_entry_beats_wildcard_session_write() {
+        let mut layers = layers();
+        layers
+            .layer(Origin::Saved)
+            .set(selector("/boards/x/target_voltage_v"), json!(1.2));
+        layers
+            .layer(Origin::Saved)
+            .set_session(selector("/boards/*/target_voltage_v"), json!(1.1));
+
+        assert_eq!(
+            layers.resolve(&path("/boards/x/target_voltage_v")),
+            Some((json!(1.2), Origin::Saved))
+        );
+        assert_eq!(
+            layers.resolve(&path("/boards/y/target_voltage_v")),
+            Some((json!(1.1), Origin::Api))
+        );
+    }
+
+    #[test]
+    fn session_write_beats_environment_while_persisted_saved_yields_to_it() {
+        let mut layers = layers();
+        layers
+            .layer(Origin::Environment)
+            .set(selector("/boards/*/target_duty_percent"), json!(50));
+        layers
+            .layer(Origin::Saved)
+            .set(selector("/boards/x/target_duty_percent"), json!(30));
+        layers
+            .layer(Origin::Saved)
+            .set_session(selector("/boards/y/target_duty_percent"), json!(70));
+
+        assert_eq!(
+            layers.candidates(&path("/boards/x/target_duty_percent")),
+            vec![(json!(50), Origin::Environment), (json!(30), Origin::Saved),]
+        );
+        assert_eq!(
+            layers.candidates(&path("/boards/y/target_duty_percent")),
+            vec![(json!(70), Origin::Api), (json!(50), Origin::Environment),]
+        );
     }
 }
