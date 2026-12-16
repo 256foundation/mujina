@@ -21,7 +21,8 @@ use bitcoin::hash_types::{BlockHash, TxMerkleNode};
 use bitcoin::hashes::{Hash as _, HashEngine as _, sha256d};
 use bitcoin::pow::{CompactTarget, Target};
 use stratum_local::coinbase::{
-    CoinbaseParts, MAX_TXOUT_LEN, build_txout, stream_legacy_coinbase, write_compact_size,
+    CoinbaseParts, MAX_TXOUT_LEN, build_txout, stream_coinbase_prefix, stream_coinbase_suffix,
+    stream_legacy_coinbase,
 };
 use stratum_local::miner::{
     DEFAULT_MAX_IN_FLIGHT_SHARES, InFlightShares, TargetState, validate_job_additions,
@@ -31,7 +32,9 @@ use stratum_local::wire::{
     RegisterResponse, RegisterStatus, ShareStatus, StratumMessage, SubmitShare, TokioFrameReader,
     decode_frame, encode_frame_vec, write_frame_timeout,
 };
-use stratum_local::{MAINNET_MAGIC, REGTEST_MAGIC, SIGNET_MAGIC, TESTNET4_MAGIC, TESTNET5_MAGIC};
+use stratum_local::{
+    MAINNET_MAGIC, REGTEST_MAGIC, SIGNET_MAGIC, TESTNET4_MAGIC, TESTNET5_MAGIC, network_name,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
@@ -886,9 +889,14 @@ fn prepare_cached_job(
 
     let en2_len = validated.en2_len;
     let miner_graffiti = graffiti[..validated.miner_graffiti_len].to_vec();
-    let total_vout_count = validated.total_vout_count;
-    let script_sig_len = validated.script_sig_len;
     let weight_need = validated.coinbase_weight_need;
+    let parts = CoinbaseParts::from_job(
+        job,
+        session_extranonce,
+        &miner_graffiti,
+        miner_vout_count,
+        &miner_vouts,
+    );
 
     let merkle_branches: Vec<TxMerkleNode> = job
         .merkle_path
@@ -902,24 +910,7 @@ fn prepare_cached_job(
 
     let merkle_root = if en2_len == 0 {
         let mut engine = sha256d::Hash::engine();
-        stream_legacy_coinbase(
-            &CoinbaseParts {
-                coinbase_version: job.coinbase_version,
-                script_sig_head: job.script_sig_head,
-                miner_extranonce: session_extranonce,
-                template_graffiti: job.template_graffiti,
-                miner_graffiti: &miner_graffiti,
-                script_sig_tail: job.script_sig_tail,
-                coinbase_sequence: job.coinbase_sequence,
-                miner_vout_count,
-                miner_vouts: &miner_vouts,
-                template_vout_count: job.template_vout_count,
-                template_vouts: job.template_vouts,
-                coinbase_lock_time: job.coinbase_lock_time,
-                merkle_path: job.merkle_path,
-            },
-            |chunk| engine.input(chunk),
-        );
+        stream_legacy_coinbase(&parts, |chunk| engine.input(chunk));
         let mut node = sha256d::Hash::from_engine(engine).to_byte_array();
         let mut concat = [0u8; 64];
         for branch in job.merkle_path.chunks_exact(32) {
@@ -929,35 +920,14 @@ fn prepare_cached_job(
         }
         MerkleRootKind::Fixed(TxMerkleNode::from_byte_array(node))
     } else {
-        // coinbase_prefix = version(4) || vin_count(1) || prevout(36) || scriptSig_len || head
-        let mut coinbase_prefix = Vec::with_capacity(42 + job.script_sig_head.len());
-        coinbase_prefix.extend_from_slice(&job.coinbase_version.to_le_bytes());
-        coinbase_prefix.push(0x01);
-        coinbase_prefix.extend_from_slice(&[0u8; 32]);
-        coinbase_prefix.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
-        let mut cs_buf = [0u8; 9];
-        let cs_len = write_compact_size(script_sig_len as u64, &mut cs_buf);
-        coinbase_prefix.extend_from_slice(&cs_buf[..cs_len]);
-        coinbase_prefix.extend_from_slice(job.script_sig_head);
-
-        // coinbase_suffix = templateGraffiti || minerGraffiti || tail || sequence(4) || vout_count || minerVouts || templateVouts || locktime(4)
-        let mut coinbase_suffix = Vec::with_capacity(
-            job.template_graffiti.len()
-                + miner_graffiti.len()
-                + job.script_sig_tail.len()
-                + 17
-                + miner_vouts.len()
-                + job.template_vouts.len(),
-        );
-        coinbase_suffix.extend_from_slice(job.template_graffiti);
-        coinbase_suffix.extend_from_slice(&miner_graffiti);
-        coinbase_suffix.extend_from_slice(job.script_sig_tail);
-        coinbase_suffix.extend_from_slice(&job.coinbase_sequence.to_le_bytes());
-        let vout_cs_len = write_compact_size(u64::from(total_vout_count), &mut cs_buf);
-        coinbase_suffix.extend_from_slice(&cs_buf[..vout_cs_len]);
-        coinbase_suffix.extend_from_slice(&miner_vouts);
-        coinbase_suffix.extend_from_slice(job.template_vouts);
-        coinbase_suffix.extend_from_slice(&job.coinbase_lock_time.to_le_bytes());
+        let mut coinbase_prefix = Vec::new();
+        stream_coinbase_prefix(&parts, session_extranonce.len() + en2_len, |chunk| {
+            coinbase_prefix.extend_from_slice(chunk);
+        });
+        let mut coinbase_suffix = Vec::new();
+        stream_coinbase_suffix(&parts, |chunk| {
+            coinbase_suffix.extend_from_slice(chunk);
+        });
 
         let extranonce_range = ExtranonceRange::full(en2_len)?;
 
@@ -1112,17 +1082,6 @@ fn validate_address_for_magic(
             network_name(magic)
         )
     })
-}
-
-fn network_name(magic: u32) -> &'static str {
-    match magic {
-        MAINNET_MAGIC => "mainnet",
-        TESTNET4_MAGIC => "testnet4",
-        TESTNET5_MAGIC => "testnet5",
-        SIGNET_MAGIC => "signet",
-        REGTEST_MAGIC => "regtest",
-        _ => "custom/testnet",
-    }
 }
 
 fn parse_job_and_target_id(id: &str) -> Option<(u32, u8)> {
