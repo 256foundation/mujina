@@ -3,9 +3,10 @@
 //! Each board driver attaches these attributes at startup so the API
 //! can identify the board and report its presence regardless of model.
 
-use crate::systree::{Claim, Cursor, MemberStatus, Report, WriteGuard};
+use crate::systree::{Claim, Cursor, MemberStatus, Report, Setting, WriteGuard, in_range};
 use crate::tracing::prelude::*;
 use crate::transport::UsbDeviceInfo;
+use crate::types::Temperature;
 
 /// Display name and systree key prefix for a board model.
 ///
@@ -185,12 +186,28 @@ fn sanitize_key_component(raw: &str) -> String {
         .collect()
 }
 
+/// Attaches a fault temperature setting under `sys`.
+///
+/// `built_in` is both the default and the upper bound. Clients may
+/// lower the threshold down to 0 C, but cannot raise it above
+/// `built_in`, so a misconfigured file cannot disable thermal
+/// protection.
+pub(super) fn fault_temperature(
+    sys: &Cursor,
+    name: &str,
+    built_in: Temperature,
+) -> Setting<Temperature> {
+    let range = Temperature::from_celsius(0.0)..=built_in;
+    sys.setting_checked(name, built_in, in_range(range))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
 
+    use crate::board::testing::{self, BoardInTree};
     use crate::systree::{Tree, Unconfigured};
     use crate::transport::usb::DevicePath;
 
@@ -261,6 +278,67 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(keys, ["test-board-usb-1-2.3", "test-board-usb-1-2.4"]);
+    }
+
+    /// Attaches a test board with a built-in fault temperature of 70 C.
+    fn board_with_fault_temperature() -> (BoardInTree, Setting<Temperature>) {
+        let board = BoardInTree::attach(testing::MODEL);
+        let built_in = Temperature::from_celsius(70.0);
+        let fault = fault_temperature(board.board.cursor(), "temperature_fault", built_in);
+        (board, fault)
+    }
+
+    fn degrees(fault: &Setting<Temperature>) -> f32 {
+        fault.get().as_degrees_c()
+    }
+
+    #[test]
+    fn a_fault_temperature_is_the_built_in_value_until_a_client_sets_it() {
+        let (board, fault) = board_with_fault_temperature();
+
+        assert_eq!(degrees(&fault), 70.0);
+        assert_eq!(board.read("temperature_fault_c"), json!(70.0));
+    }
+
+    #[test]
+    fn a_client_lowers_a_fault_temperature_as_far_as_0_c() {
+        let (board, fault) = board_with_fault_temperature();
+
+        board
+            .store(&[("temperature_fault_c", json!(65.0))])
+            .expect("a lower fault temperature");
+        assert_eq!(degrees(&fault), 65.0);
+
+        board
+            .store(&[("temperature_fault_c", json!(0.0))])
+            .expect("the lowest fault temperature");
+        assert_eq!(degrees(&fault), 0.0);
+    }
+
+    #[test]
+    fn a_fault_temperature_above_the_built_in_value_is_refused() {
+        let (board, fault) = board_with_fault_temperature();
+        board
+            .store(&[("temperature_fault_c", json!(65.0))])
+            .expect("a lower fault temperature");
+
+        let refused = board.store(&[("temperature_fault_c", json!(70.5))]);
+
+        assert!(refused.is_err(), "a value above the built-in one");
+        assert_eq!(degrees(&fault), 65.0);
+        board
+            .store(&[("temperature_fault_c", json!(70.0))])
+            .expect("the built-in value again");
+    }
+
+    #[test]
+    fn a_negative_fault_temperature_is_refused() {
+        let (board, fault) = board_with_fault_temperature();
+
+        let refused = board.store(&[("temperature_fault_c", json!(-0.5))]);
+
+        assert!(refused.is_err(), "a value under 0 C");
+        assert_eq!(degrees(&fault), 70.0);
     }
 
     #[test]
