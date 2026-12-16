@@ -7,7 +7,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 
-use crate::peripheral::regulator::VoltageRegulator;
+use crate::regulator::Consumer;
 
 /// The chips' reset line.
 ///
@@ -33,6 +33,10 @@ pub struct BoardPeripherals {
     /// The chips' reset line
     pub reset_line: Box<dyn ResetLine>,
 
-    /// Voltage regulator control
-    pub voltage_regulator: Box<dyn VoltageRegulator>,
+    /// Thread's consumer handle for the core rail regulator.
+    ///
+    /// Requests core voltage and rail enable state through this handle.
+    /// Because other consumers may share the regulator, the rail can
+    /// sit above what this thread requested.
+    pub regulator: Consumer,
 }

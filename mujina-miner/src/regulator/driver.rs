@@ -35,7 +35,7 @@ pub enum DriverError {
     /// configured, is in this state. The regulator records voltage
     /// requests meanwhile and writes them when the board calls
     /// [`Regulator::sync`](super::Regulator::sync).
-    #[error("the regulator chip is not ready")]
+    #[error("the regulator chip is not ready; its input supply may be off")]
     NotReady,
 
     /// The write failed.

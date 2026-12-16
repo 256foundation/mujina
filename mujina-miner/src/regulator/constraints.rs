@@ -48,6 +48,14 @@ impl RampRate {
         }
     }
 
+    /// Creates a rate from millivolts per microsecond.
+    ///
+    /// This is the unit of the PMBus `VOUT_TRANSITION_RATE`, so a
+    /// board can give the regulator and its chip the same number.
+    pub fn from_mv_per_us(rate: f32) -> Self {
+        Self::from_uv_per_us((rate * 1000.0).round() as u32)
+    }
+
     /// Returns the time a move between two set points takes.
     pub fn ramp_time(&self, from: Voltage, to: Voltage) -> Duration {
         match self.uv_per_us {

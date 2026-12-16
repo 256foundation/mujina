@@ -6,6 +6,7 @@
 //! Datasheet: <https://www.ti.com/lit/ds/symlink/tps546d24a.pdf>
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::tracing::prelude::*;
 use anyhow::{Result, bail};
@@ -14,8 +15,8 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use super::pmbus::{self, PmbusCommand, StatusDecoder, VoutMode, linear11};
-use super::regulator::{RegulatorReadings, VoltageRegulator};
 use crate::hw_trait::I2c;
+use crate::regulator::{Constraints, Driver, DriverError, RampRate, RegulatorReadings};
 use crate::types::{Current, Power, Ratio, Temperature, Voltage};
 
 /// Constants for TPS546 device identification
@@ -135,6 +136,24 @@ pub struct Tps546Config {
     /// Tuning computed for the board's power stage, or `None` to run
     /// on what the chip loads from its pin straps and NVM.
     pub power_stage: Option<PowerStageTuning>,
+}
+
+impl Tps546Config {
+    /// Returns the regulator constraints for this configuration.
+    ///
+    /// The voltage range is `VOUT_MIN`--`VOUT_MAX`, the ramp rate is
+    /// `VOUT_TRANSITION_RATE`, and the turn-on time is `TON_DELAY`
+    /// plus `TON_RISE`, so the regulator waits as long as the chip
+    /// takes. A board that allows less than the chip narrows the
+    /// range.
+    pub fn constraints(&self) -> Constraints {
+        let turn_on_ms = (self.ton_delay + self.ton_rise).max(0) as u64;
+        Constraints {
+            voltage: self.vout_min..=self.vout_max,
+            ramp_rate: RampRate::from_mv_per_us(self.vout_transition_rate),
+            turn_on_time: Duration::from_millis(turn_on_ms),
+        }
+    }
 }
 
 /// Loop compensation and current-sense tuning for a power stage.
@@ -1462,7 +1481,12 @@ fn transition_rate_word(mv_per_us: f32) -> u16 {
     EXPONENT_MINUS_4 | sixteenths as u16
 }
 
-/// Consumer handle on a shared TPS546.
+/// Regulator driver over a shared TPS546.
+///
+/// The board's monitor shares the chip. It reads the telemetry, and
+/// on a board whose input supply may be off at start it configures
+/// the chip late. The driver is not ready until the chip is
+/// configured.
 pub struct Tps546Regulator<I2C: I2c> {
     tps546: Arc<Mutex<Tps546<I2C>>>,
 }
@@ -1474,25 +1498,32 @@ impl<I2C: I2c> Tps546Regulator<I2C> {
 }
 
 #[async_trait]
-impl<I2C: I2c + Send> VoltageRegulator for Tps546Regulator<I2C> {
-    async fn enable(&mut self) -> Result<()> {
-        self.tps546.lock().await.enable_output().await
+impl<I2C: I2c + Send> Driver for Tps546Regulator<I2C> {
+    async fn set_voltage(&mut self, voltage: Voltage) -> Result<(), DriverError> {
+        let mut tps546 = self.tps546.lock().await;
+        if !tps546.is_configured() {
+            return Err(DriverError::NotReady);
+        }
+        Ok(tps546.set_vout_target(voltage).await?)
     }
 
-    async fn disable(&mut self) -> Result<()> {
-        self.tps546.lock().await.disable_output().await
+    async fn enable(&mut self) -> Result<(), DriverError> {
+        let mut tps546 = self.tps546.lock().await;
+        if !tps546.is_configured() {
+            return Err(DriverError::NotReady);
+        }
+        Ok(tps546.enable_output().await?)
     }
 
-    async fn is_enabled(&mut self) -> Result<bool> {
-        self.tps546.lock().await.output_enabled().await
-    }
-
-    async fn set_voltage(&mut self, voltage: Voltage) -> Result<()> {
-        self.tps546.lock().await.set_vout_target(voltage).await
-    }
-
-    async fn get_voltage(&mut self) -> Result<Voltage> {
-        self.tps546.lock().await.get_vout_target().await
+    async fn disable(&mut self) -> Result<(), DriverError> {
+        let mut tps546 = self.tps546.lock().await;
+        // The turn-off goes out even before the chip is configured.
+        // A chip whose configuration failed part-way may still have
+        // its output on, and an emergency stop must reach it.
+        match tps546.disable_output().await {
+            Err(_) if !tps546.is_configured() => Err(DriverError::NotReady),
+            result => result.map_err(DriverError::Failed),
+        }
     }
 }
 
@@ -1500,7 +1531,9 @@ impl<I2C: I2c + Send> VoltageRegulator for Tps546Regulator<I2C> {
 mod tests {
     use super::*;
     use crate::hw_trait::{HwError, Result as HwResult};
+    use crate::regulator::{self, Regulator};
     use std::collections::HashMap;
+    use std::time::Duration;
 
     /// Mock I2C bus backed by a table of PMBus registers.
     ///
@@ -1750,6 +1783,40 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_regulator_waits_for_the_ramp_and_the_turn_on_the_chip_is_given() {
+        let config = Tps546Config {
+            vout_transition_rate: 0.5,
+            ton_delay: 2,
+            ton_rise: 3,
+            ..config()
+        };
+        let table = init_table_with_operation(pmbus::Operation::On);
+        let tps = Arc::new(Mutex::new(Tps546::new(table, config.clone())));
+        configure(&tps).await;
+        let driver = Tps546Regulator::new(tps);
+        let regulator = Regulator::new(Box::new(driver), config.constraints());
+        let mut consumer = regulator.consumer("test");
+
+        let start = tokio::time::Instant::now();
+        consumer.enable().await.unwrap();
+        let turned_on = start.elapsed();
+        let start = tokio::time::Instant::now();
+        consumer
+            .set_voltage(Voltage::from_volts(2.0)..=Voltage::from_volts(2.0))
+            .await
+            .unwrap();
+        let moved = start.elapsed();
+
+        assert_eq!(turned_on, Duration::from_millis(5));
+        // 1 V at 0.5 mV/us
+        assert_eq!(moved, Duration::from_millis(2));
+        assert_eq!(
+            regulator.constraints().voltage,
+            config.vout_min..=config.vout_max
+        );
+    }
+
     #[test]
     fn a_transition_rate_is_written_in_sixteenths_within_the_chips_range() {
         // Exponent -4 in the top five bits, the mantissa below.
@@ -1831,5 +1898,128 @@ mod tests {
             .expect_err("commanded-on output that is off");
 
         assert!(err.to_string().contains("Power controller is OFF"), "{err}");
+    }
+
+    type SharedTps546 = Arc<Mutex<Tps546<RegisterTable>>>;
+
+    /// Returns an unconfigured driver and its shared chip.
+    fn driver_over(table: RegisterTable) -> (Tps546Regulator<RegisterTable>, SharedTps546) {
+        let tps = Arc::new(Mutex::new(Tps546::new(table, config())));
+        (Tps546Regulator::new(tps.clone()), tps)
+    }
+
+    /// Configures the chip under a driver, as a board does.
+    async fn configure(tps: &SharedTps546) {
+        let mut chip = tps.lock().await;
+        chip.init().await.expect("init against the mock");
+    }
+
+    /// Returns `init_table` with `OPERATION` set to `operation`.
+    fn init_table_with_operation(operation: pmbus::Operation) -> RegisterTable {
+        let mut table = init_table();
+        table
+            .registers
+            .insert(PmbusCommand::Operation.as_u8(), vec![operation.as_u8()]);
+        table
+    }
+
+    #[tokio::test]
+    async fn the_driver_is_not_ready_before_configuration() {
+        let (mut driver, tps) = driver_over(init_table());
+
+        let set = driver.set_voltage(Voltage::from_volts(1.1)).await;
+        let enabled = driver.enable().await;
+
+        assert!(matches!(set, Err(DriverError::NotReady)), "{set:?}");
+        assert!(matches!(enabled, Err(DriverError::NotReady)), "{enabled:?}");
+        assert!(tps.lock().await.i2c.writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_driver_reports_a_write_the_chip_did_not_take_as_failed() {
+        let (mut driver, tps) = driver_over(init_table());
+        configure(&tps).await;
+
+        // 2.5 V is above the chip's VOUT_MAX, and the mock has no
+        // OPERATION to read back.
+        let set = driver.set_voltage(Voltage::from_volts(2.5)).await;
+        let enabled = driver.enable().await;
+
+        assert!(matches!(set, Err(DriverError::Failed(_))), "{set:?}");
+        assert!(
+            matches!(enabled, Err(DriverError::Failed(_))),
+            "{enabled:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_driver_turns_off_a_chip_that_is_not_configured() {
+        let off = pmbus::Operation::OffImmediate;
+        let (mut driver, tps) = driver_over(init_table_with_operation(off));
+
+        driver.disable().await.expect("the chip took the write");
+
+        let chip = tps.lock().await;
+        assert!(!chip.is_configured());
+        assert_eq!(
+            chip.i2c.writes_of(PmbusCommand::Operation),
+            vec![&[PmbusCommand::Operation.as_u8(), off.as_u8()][..]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_off_is_not_ready_only_before_configuration() {
+        // The mock has no OPERATION to read back, so the turn-off
+        // fails, as it does on a chip without its input supply.
+        let (mut driver, tps) = driver_over(init_table());
+
+        let before = driver.disable().await;
+        configure(&tps).await;
+        let after = driver.disable().await;
+
+        assert!(matches!(before, Err(DriverError::NotReady)), "{before:?}");
+        assert!(matches!(after, Err(DriverError::Failed(_))), "{after:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_made_before_configuration_reaches_the_chip_after_it() {
+        let on = pmbus::Operation::On;
+        let (driver, tps) = driver_over(init_table_with_operation(on));
+        let constraints = Constraints {
+            voltage: Voltage::from_volts(1.0)..=Voltage::from_volts(1.3),
+            ramp_rate: RampRate::INSTANT,
+            turn_on_time: Duration::ZERO,
+        };
+        let regulator = Regulator::new(Box::new(driver), constraints);
+        let mut consumer = regulator.consumer("test");
+
+        // The regulator records the request and leaves the output
+        // off, as on a board whose input supply is still off.
+        let wanted = Voltage::from_volts(1.2);
+        consumer
+            .set_voltage(wanted..=Voltage::from_volts(1.3))
+            .await
+            .expect("the request is recorded");
+        let early = consumer.enable().await;
+        assert!(
+            matches!(early, Err(regulator::Error::Driver(DriverError::NotReady))),
+            "{early:?}"
+        );
+        assert!(tps.lock().await.i2c.writes.is_empty());
+
+        configure(&tps).await;
+        let configured = tps.lock().await.i2c.writes.len();
+        consumer.enable().await.expect("the chip is configured");
+
+        let mut chip = tps.lock().await;
+        let set_point = chip.encode_voltage(wanted.volts()).await.unwrap();
+        let [low, high] = set_point.to_le_bytes();
+        assert_eq!(
+            chip.i2c.writes[configured..],
+            [
+                vec![PmbusCommand::VoutCommand.as_u8(), low, high],
+                vec![PmbusCommand::Operation.as_u8(), on.as_u8()],
+            ]
+        );
     }
 }

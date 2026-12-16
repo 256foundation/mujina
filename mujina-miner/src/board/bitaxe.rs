@@ -2,6 +2,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use std::{
     fmt,
+    ops::RangeInclusive,
     pin::Pin,
     sync::{Arc, Mutex as StdMutex},
     task::{Context, Poll},
@@ -45,9 +46,9 @@ use crate::{
     peripheral::{
         emc2101::{DiodeCalibration, Emc2101, Emc2101Config, Percent},
         fan::FanAttributes,
-        regulator::RegulatorAttributes,
         tps546::{Tps546, Tps546Config, Tps546Regulator},
     },
+    regulator::{Constraints, Regulator, RegulatorAttributes},
     systree::{Cursor, Report, WriteGuard},
     tracing::prelude::*,
     transport::{
@@ -67,6 +68,14 @@ const MODEL: BoardModel = BoardModel {
     name: "Bitaxe Gamma",
     key: "bitaxe-gamma",
 };
+
+/// Allowed output voltage range for the core power rail.
+///
+/// The board sets the limits, and they are narrower than the
+/// regulator chip's own range, which reaches 2.0 V and would damage
+/// the ASIC.
+const CORE_VOLTAGE_LIMITS: RangeInclusive<Voltage> =
+    Voltage::from_volts(1.0)..=Voltage::from_volts(1.3);
 
 /// Default fan duty cycle applied when no target is configured.
 ///
@@ -161,19 +170,23 @@ async fn create_from_usb(
     let cancel = CancellationToken::new();
     let monitor_handle = hardware.spawn_monitor(attrs, thread_shutdown_tx, cancel.clone());
 
-    let voltage_regulator = Tps546Regulator::new(hardware.regulator.clone());
-
-    // The hash thread takes the data port and the reset line
     let BitaxeDevice {
         data_reader,
         data_writer,
         reset_line,
+        regulator,
         ..
     } = hardware;
 
+    let mut hash_consumer = regulator.consumer("hash thread");
+    hash_consumer
+        .set_voltage(Voltage::from_volts(1.15)..=*CORE_VOLTAGE_LIMITS.end())
+        .await
+        .context("failed to request baseline core voltage")?;
+
     let peripherals = BoardPeripherals {
         reset_line: Box::new(reset_line),
-        voltage_regulator: Box::new(voltage_regulator),
+        regulator: hash_consumer,
     };
 
     // One chip, so the chain's nameplate rate is the chip's.
@@ -259,7 +272,8 @@ struct BitaxeDevice {
     data_reader: FramedRead<TracingReader<SerialReader>, bm13xx::FrameCodec>,
     data_writer: FramedWrite<SerialWriter, bm13xx::FrameCodec>,
     emc2101: Arc<Mutex<Emc2101<BitaxeRawI2c>>>,
-    regulator: Arc<Mutex<Tps546<BitaxeRawI2c>>>,
+    tps546: Arc<Mutex<Tps546<BitaxeRawI2c>>>,
+    regulator: Regulator,
     reset_line: BitaxeResetLine,
     serial_number: Option<String>,
 }
@@ -303,7 +317,11 @@ impl BitaxeDevice {
         i2c.set_frequency(100_000).await?;
 
         let emc2101 = Arc::new(Mutex::new(init_fan_controller(i2c.clone()).await?));
-        let regulator = Arc::new(Mutex::new(init_power_controller(i2c.clone()).await?));
+        let tps546 = Arc::new(Mutex::new(init_power_controller(i2c.clone()).await?));
+        let regulator = Regulator::new(
+            Box::new(Tps546Regulator::new(tps546.clone())),
+            core_rail_constraints(),
+        );
 
         let reset_line = BitaxeResetLine {
             nrst_pin: reset_pin,
@@ -314,6 +332,7 @@ impl BitaxeDevice {
             data_reader,
             data_writer,
             emc2101,
+            tps546,
             regulator,
             reset_line,
             serial_number: device.serial_number.clone(),
@@ -329,6 +348,7 @@ impl BitaxeDevice {
     ) -> JoinHandle<()> {
         let monitor = BitaxeMonitor {
             emc2101: self.emc2101.clone(),
+            tps546: self.tps546.clone(),
             regulator: self.regulator.clone(),
             attrs,
             thread_shutdown,
@@ -345,7 +365,12 @@ impl BitaxeDevice {
 /// The device assembles this and moves it into the spawned task.
 struct BitaxeMonitor {
     emc2101: Arc<Mutex<Emc2101<BitaxeRawI2c>>>,
-    regulator: Arc<Mutex<Tps546<BitaxeRawI2c>>>,
+
+    /// Core rail regulator handle used for telemetry reads.
+    tps546: Arc<Mutex<Tps546<BitaxeRawI2c>>>,
+
+    /// The core rail's regulator, which the shutdown turns off.
+    regulator: Regulator,
 
     /// Board systree attributes for publishing telemetry and reading
     /// client settings.
@@ -434,7 +459,7 @@ impl BitaxeMonitor {
             )
         };
 
-        let core = self.regulator.lock().await.read_telemetry().await;
+        let core = self.tps546.lock().await.read_telemetry().await;
 
         const EXPECTED_MIN_C: f32 = 0.0;
         const EXPECTED_MAX_C: f32 = 120.0;
@@ -553,9 +578,11 @@ impl BitaxeMonitor {
             warn!("Failed to hold chips in reset: {}", e);
         }
 
-        match self.regulator.lock().await.disable_output().await {
+        // Through the regulator and not the chip, so the regulator
+        // knows that the output is off
+        match self.regulator.force_disable().await {
             Ok(()) => debug!("Core voltage turned off"),
-            Err(e) => warn!("Failed to disable output: {}", e),
+            Err(e) => warn!("Failed to disable output: {e}"),
         }
     }
 }
@@ -577,8 +604,20 @@ async fn init_fan_controller(i2c: BitaxeRawI2c) -> Result<Emc2101<BitaxeRawI2c>>
     Ok(fan)
 }
 
-async fn init_power_controller(i2c: BitaxeRawI2c) -> Result<Tps546<BitaxeRawI2c>> {
-    let config = Tps546Config {
+/// Returns what the core rail's regulator can do on this board.
+///
+/// The timing is the regulator chip's configuration, and the range
+/// is the board's limits, which are narrower than the chip's.
+fn core_rail_constraints() -> Constraints {
+    Constraints {
+        voltage: CORE_VOLTAGE_LIMITS,
+        ..power_controller_config().constraints()
+    }
+}
+
+/// Returns the TPS546 configuration for the core power rail.
+fn power_controller_config() -> Tps546Config {
+    Tps546Config {
         phase: 0x00,
         frequency_switch_khz: 650,
 
@@ -592,6 +631,7 @@ async fn init_power_controller(i2c: BitaxeRawI2c) -> Result<Tps546<BitaxeRawI2c>
         vout_min: Voltage::from_volts(1.0),
         vout_max: Voltage::from_volts(2.0),
         vout_command: Voltage::from_volts(1.15),
+        // Chip hardware default
         vout_transition_rate: 1.0,
 
         vout_ov_fault_limit: Ratio::from_factor(1.25),
@@ -622,9 +662,11 @@ async fn init_power_controller(i2c: BitaxeRawI2c) -> Result<Tps546<BitaxeRawI2c>
         // Board hardware does not drive the regulator control pin.
         obey_control_pin: false,
         power_stage: None,
-    };
+    }
+}
 
-    let mut tps546 = Tps546::new(i2c, config);
+async fn init_power_controller(i2c: BitaxeRawI2c) -> Result<Tps546<BitaxeRawI2c>> {
+    let mut tps546 = Tps546::new(i2c, power_controller_config());
 
     tps546
         .init()

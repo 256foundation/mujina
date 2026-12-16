@@ -416,7 +416,7 @@ where
         if let Err(e) = self.peripherals.reset_line.assert().await {
             warn!(error = %e, "Failed to assert chip reset on exit");
         }
-        if let Err(e) = self.peripherals.voltage_regulator.disable().await {
+        if let Err(e) = self.peripherals.regulator.disable().await {
             warn!(error = %e, "Failed to disable core voltage on exit");
         }
     }
@@ -573,7 +573,7 @@ where
         // Power the core rail before releasing reset
         debug!("Enabling core voltage");
         self.peripherals
-            .voltage_regulator
+            .regulator
             .enable()
             .await
             .context("failed to enable core voltage")?;
@@ -1091,7 +1091,7 @@ mod tests {
     use super::*;
     use crate::asic::bm13xx::chip_config;
     use crate::asic::bm13xx::peripherals::ResetLine;
-    use crate::peripheral::regulator::VoltageRegulator;
+    use crate::regulator::{Constraints, Consumer, Driver, DriverError, RampRate, Regulator};
     use crate::types::Voltage;
 
     #[test]
@@ -1270,7 +1270,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct PeripheralFlags {
         reset_asserted: Arc<AtomicBool>,
-        rail_disabled: Arc<AtomicBool>,
+        rail_enabled: Arc<AtomicBool>,
     }
 
     struct MockResetLine(PeripheralFlags);
@@ -1291,28 +1291,29 @@ mod tests {
     struct MockRegulator(PeripheralFlags);
 
     #[async_trait]
-    impl VoltageRegulator for MockRegulator {
-        async fn enable(&mut self) -> Result<()> {
-            self.0.rail_disabled.store(false, Ordering::SeqCst);
+    impl Driver for MockRegulator {
+        async fn enable(&mut self) -> std::result::Result<(), DriverError> {
+            self.0.rail_enabled.store(true, Ordering::SeqCst);
             Ok(())
         }
 
-        async fn disable(&mut self) -> Result<()> {
-            self.0.rail_disabled.store(true, Ordering::SeqCst);
+        async fn disable(&mut self) -> std::result::Result<(), DriverError> {
+            self.0.rail_enabled.store(false, Ordering::SeqCst);
             Ok(())
         }
 
-        async fn is_enabled(&mut self) -> Result<bool> {
-            Ok(!self.0.rail_disabled.load(Ordering::SeqCst))
-        }
-
-        async fn set_voltage(&mut self, _voltage: Voltage) -> Result<()> {
+        async fn set_voltage(&mut self, _voltage: Voltage) -> std::result::Result<(), DriverError> {
             Ok(())
         }
+    }
 
-        async fn get_voltage(&mut self) -> Result<Voltage> {
-            Ok(Voltage::from_volts(1.15))
-        }
+    fn mock_regulator(flags: PeripheralFlags) -> Consumer {
+        let constraints = Constraints {
+            voltage: Voltage::from_volts(1.0)..=Voltage::from_volts(1.3),
+            ramp_rate: RampRate::INSTANT,
+            turn_on_time: Duration::ZERO,
+        };
+        Regulator::new(Box::new(MockRegulator(flags)), constraints).consumer("test")
     }
 
     fn spawn_thread<R, W>(
@@ -1327,7 +1328,7 @@ mod tests {
         let flags = PeripheralFlags::default();
         let peripherals = BoardPeripherals {
             reset_line: Box::new(MockResetLine(flags.clone())),
-            voltage_regulator: Box::new(MockRegulator(flags.clone())),
+            regulator: mock_regulator(flags.clone()),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(());
 
@@ -1385,7 +1386,7 @@ mod tests {
         assert!(closed.expect("actor should exit").is_none());
 
         assert!(flags.reset_asserted.load(Ordering::SeqCst));
-        assert!(flags.rail_disabled.load(Ordering::SeqCst));
+        assert!(!flags.rail_enabled.load(Ordering::SeqCst));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1404,7 +1405,7 @@ mod tests {
         assert!(closed.expect("actor should exit").is_none());
 
         assert!(flags.reset_asserted.load(Ordering::SeqCst));
-        assert!(flags.rail_disabled.load(Ordering::SeqCst));
+        assert!(!flags.rail_enabled.load(Ordering::SeqCst));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1423,7 +1424,7 @@ mod tests {
             .expect("actor should drop its shutdown receiver");
 
         assert!(flags.reset_asserted.load(Ordering::SeqCst));
-        assert!(flags.rail_disabled.load(Ordering::SeqCst));
+        assert!(!flags.rail_enabled.load(Ordering::SeqCst));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1440,7 +1441,7 @@ mod tests {
         assert!(closed.expect("actor should exit").is_none());
 
         assert!(flags.reset_asserted.load(Ordering::SeqCst));
-        assert!(flags.rail_disabled.load(Ordering::SeqCst));
+        assert!(!flags.rail_enabled.load(Ordering::SeqCst));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1477,7 +1478,7 @@ mod tests {
             .await
             .expect("actor should drop its shutdown receiver");
         assert!(flags.reset_asserted.load(Ordering::SeqCst));
-        assert!(flags.rail_disabled.load(Ordering::SeqCst));
+        assert!(!flags.rail_enabled.load(Ordering::SeqCst));
     }
 
     /// Sink that records register commands and discards job commands.
@@ -1532,7 +1533,7 @@ mod tests {
         let flags = PeripheralFlags::default();
         let peripherals = BoardPeripherals {
             reset_line: Box::new(MockResetLine(flags.clone())),
-            voltage_regulator: Box::new(MockRegulator(flags)),
+            regulator: mock_regulator(flags),
         };
         let (event_tx, _event_rx) = mpsc::channel(4);
         let (reader, _channels) =
