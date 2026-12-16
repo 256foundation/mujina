@@ -159,6 +159,17 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_voltage_renders_and_reads_back() {
+        let offset = Voltage::from_mv(-20);
+
+        assert_eq!(offset.to_json(), json!(-0.02));
+        assert_eq!(
+            Voltage::from_json(&json!(-0.02)).expect("a voltage"),
+            offset
+        );
+    }
+
+    #[test]
     fn what_it_renders_reads_back_as_the_same_voltage() {
         for uv in (800_000..=1_400_000).step_by(100) {
             let voltage = Voltage::from_uv(uv);
