@@ -8,8 +8,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
-use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time;
 
 use super::constraints::Constraints;
@@ -48,10 +47,12 @@ impl Regulator {
             "a regulator's constraints must allow at least one voltage"
         );
 
+        let initial = *constraints.voltage.start();
         let table = Table {
             consumers: BTreeMap::new(),
             next_id: 0,
-            set_point: *constraints.voltage.start(),
+            set_point: initial,
+            last_notified_voltage: initial,
         };
         let chip = Chip {
             driver,
@@ -72,8 +73,8 @@ impl Regulator {
     /// The name appears in logs. The consumer starts with no
     /// voltage request and without the output enabled.
     pub fn consumer(&self, name: &str) -> Consumer {
-        let (id, events) = self.shared.table.lock().add(name);
-        Consumer::new(self.clone(), id, events)
+        let (id, notify) = self.shared.table.lock().add(name);
+        Consumer::new(self.clone(), id, notify)
     }
 
     /// Returns the constraints the regulator was created with.
@@ -132,9 +133,10 @@ impl Regulator {
     /// The counterpart of the kernel's `regulator_sync_voltage`. A
     /// board calls it after it has configured a chip that was not
     /// ready, or one that lost its state, so the requests recorded
-    /// meanwhile take effect. It writes the set point alone and
-    /// leaves the output as it is. It then sends [`Event::Ready`]
-    /// to each consumer.
+    /// meanwhile take effect. It writes the set point alone, resets
+    /// the recorded output state to unknown, clears each consumer's
+    /// enable so consumers re-enable cleanly, and sends
+    /// [`Event::Ready`] to each consumer.
     ///
     /// # Errors
     ///
@@ -144,8 +146,26 @@ impl Regulator {
     pub async fn sync(&self) -> Result<(), Error> {
         let mut chip = self.shared.chip.lock().await;
 
+        // Reconcile an output left on after a consumer dropped
+        // outside a Tokio runtime before resetting state.
+        if chip.on != Some(false) {
+            self.turn_off_unless_wanted(&mut chip).await?;
+        }
+
         chip.set_point = None;
         self.follow_requests(&mut chip, None).await?;
+
+        // The chip may have lost its state (for example after power
+        // loss and re-init), so mark output state unknown and clear
+        // consumer enables so re-enabling after Event::Ready writes
+        // to the chip.
+        chip.on = None;
+        {
+            let mut table = self.shared.table.lock();
+            for entry in table.consumers.values_mut() {
+                entry.enabled = false;
+            }
+        }
         // A consumer that found the chip not ready may try again.
         self.tell_others(None, Event::Ready);
         Ok(())
@@ -197,13 +217,32 @@ impl Regulator {
 
         let (earlier, changed) = {
             let mut table = self.shared.table.lock();
-            if let Some(asked) = &asked {
-                table.check(&self.shared.constraints.voltage, consumer, asked)?;
-            }
+            let clamped = match asked {
+                Some(asked) => {
+                    let limits = &self.shared.constraints.voltage;
+                    table.check(limits, consumer, &asked)?;
+                    let low = (*asked.start()).max(*limits.start());
+                    let high = (*asked.end()).min(*limits.end());
+                    Some(low..=high)
+                }
+                None => None,
+            };
             let entry = table.entry(consumer);
-            let changed = entry.request != asked;
-            (mem::replace(&mut entry.request, asked), changed)
+            let changed = entry.request != clamped;
+            (mem::replace(&mut entry.request, clamped), changed)
         };
+
+        // Reconcile an output left on after a consumer dropped
+        // outside a Tokio runtime.
+        if chip.on != Some(false) {
+            match self.turn_off_unless_wanted(&mut chip).await {
+                Ok(()) | Err(DriverError::NotReady) => {}
+                Err(DriverError::Failed(error)) => {
+                    warn!(%error, "Could not turn an unwanted output off");
+                }
+            }
+        }
+
         // A withdrawal of nothing leaves the decision as it was. A
         // chip that needs the set point again gets it from `sync`.
         if !changed && earlier.is_none() {
@@ -234,17 +273,19 @@ impl Regulator {
     pub(super) async fn enable(&self, consumer: ConsumerId) -> Result<(), Error> {
         let mut chip = self.shared.chip.lock().await;
 
-        let earlier = mem::replace(&mut self.shared.table.lock().entry(consumer).enabled, true);
         // The chip must have the right set point before its output
-        // comes up.
-        let turned_on = match self.follow_requests(&mut chip, Some(consumer)).await {
-            Ok(_) => chip.turn_on(self.shared.constraints.turn_on_time).await,
-            Err(error) => Err(error),
-        };
-        turned_on.map_err(|error| {
-            self.shared.table.lock().entry(consumer).enabled = earlier;
-            Error::from(error)
-        })
+        // comes up. Run this before recording the enable so dropping
+        // the future during the set-point write does not strand
+        // `enabled` true.
+        self.follow_requests(&mut chip, Some(consumer)).await?;
+
+        let earlier = mem::replace(&mut self.shared.table.lock().entry(consumer).enabled, true);
+        chip.turn_on(self.shared.constraints.turn_on_time)
+            .await
+            .map_err(|error| {
+                self.shared.table.lock().entry(consumer).enabled = earlier;
+                Error::from(error)
+            })
     }
 
     /// Clears a consumer's enable and turns off an unwanted output.
@@ -271,6 +312,9 @@ impl Regulator {
             return;
         };
         debug!(consumer = %entry.name, "Regulator consumer went away");
+        if entry.request.is_none() && !entry.enabled {
+            return;
+        }
         if entry.request.is_some() {
             self.tell_others(Some(consumer), Event::RequestsChanged);
         }
@@ -286,8 +330,11 @@ impl Regulator {
     async fn follow_withdrawal(&self, consumer: ConsumerId) {
         let mut chip = self.shared.chip.lock().await;
 
-        if let Err(error) = self.turn_off_unless_wanted(&mut chip).await {
-            warn!(%error, "Could not turn the output off after a consumer went away");
+        match self.turn_off_unless_wanted(&mut chip).await {
+            Ok(()) | Err(DriverError::NotReady) => {}
+            Err(DriverError::Failed(error)) => {
+                warn!(%error, "Could not turn the output off after a consumer went away");
+            }
         }
         match self.follow_requests(&mut chip, Some(consumer)).await {
             Ok(_) | Err(DriverError::NotReady) => {}
@@ -301,8 +348,9 @@ impl Regulator {
     ///
     /// Returns the set point once the output has reached it. A
     /// driver that is not ready leaves the decision on record for
-    /// `sync` to write. `cause` is the consumer whose call this is,
-    /// which does not hear the event.
+    /// `sync` to write without emitting [`Event::VoltageChanged`].
+    /// `cause` is the consumer whose call this is, which does not
+    /// hear the event.
     async fn follow_requests(
         &self,
         chip: &mut Chip,
@@ -312,13 +360,22 @@ impl Regulator {
         let target = self.shared.table.lock().decision(&constraints.voltage);
 
         let written = chip.write_set_point(target, constraints).await;
-        if matches!(written, Ok(_) | Err(DriverError::NotReady)) {
-            // Recorded before the wait, so the record is right even
-            // if the caller gives up during the ramp.
-            let earlier = mem::replace(&mut self.shared.table.lock().set_point, target);
-            if earlier != target {
-                self.tell_others(cause, Event::VoltageChanged(target));
+        match &written {
+            Ok(_) => {
+                // Recorded before the wait, so the record is right
+                // even if the caller gives up during the ramp.
+                let mut table = self.shared.table.lock();
+                table.set_point = target;
+                let earlier = mem::replace(&mut table.last_notified_voltage, target);
+                drop(table);
+                if earlier != target {
+                    self.tell_others(cause, Event::VoltageChanged(target));
+                }
             }
+            Err(DriverError::NotReady) => {
+                self.shared.table.lock().set_point = target;
+            }
+            Err(DriverError::Failed(_)) => {}
         }
         settle(written?).await;
         Ok(target)
@@ -341,17 +398,14 @@ impl Regulator {
             .iter_mut()
             .filter(|(id, _)| Some(**id) != cause);
         for (_, entry) in others {
-            // The receiver lives as long as the entry, so the queue
-            // can only be full.
-            if entry.events.try_send(event).is_err() {
-                entry.behind = true;
-            }
+            entry.pending.push(event);
+            entry.notify.notify_one();
         }
     }
 
-    /// Returns whether a consumer missed events, and forgets it.
-    pub(super) fn take_behind(&self, consumer: ConsumerId) -> bool {
-        mem::take(&mut self.shared.table.lock().entry(consumer).behind)
+    /// Pops the highest-priority pending event for a consumer.
+    pub(super) fn take_event(&self, consumer: ConsumerId) -> Option<Event> {
+        self.shared.table.lock().entry(consumer).pending.pop()
     }
 }
 
@@ -394,30 +448,29 @@ struct Table {
 
     /// The set point last written, or recorded while not ready.
     set_point: Voltage,
+
+    /// The last set point confirmed written to the chip and reported
+    /// through [`Event::VoltageChanged`].
+    last_notified_voltage: Voltage,
 }
 
 impl Table {
-    /// Adds a consumer and returns its identifier and its events.
-    fn add(&mut self, name: &str) -> (ConsumerId, mpsc::Receiver<Event>) {
-        // How many events wait for a consumer that does not read them.
-        // A consumer that never reads, such as a client's request,
-        // costs this many and no more.
-        const EVENT_BACKLOG: usize = 16;
-
+    /// Adds a consumer and returns its identifier and event notifier.
+    fn add(&mut self, name: &str) -> (ConsumerId, Arc<Notify>) {
         let id = ConsumerId(self.next_id);
         self.next_id += 1;
-        let (events, receiver) = mpsc::channel(EVENT_BACKLOG);
+        let notify = Arc::new(Notify::new());
         self.consumers.insert(
             id,
             Entry {
                 name: name.to_owned(),
                 request: None,
                 enabled: false,
-                events,
-                behind: false,
+                pending: PendingEvents::default(),
+                notify: notify.clone(),
             },
         );
-        (id, receiver)
+        (id, notify)
     }
 
     fn entry(&mut self, consumer: ConsumerId) -> &mut Entry {
@@ -497,11 +550,46 @@ struct Entry {
     /// consumer changes nothing.
     enabled: bool,
 
-    /// The queue of the events the consumer has not read.
-    events: mpsc::Sender<Event>,
+    /// Coalesced events awaiting delivery to this consumer.
+    pending: PendingEvents,
 
-    /// Whether an event found the queue full and was lost.
-    behind: bool,
+    /// Wakes the consumer when a pending event is recorded.
+    notify: Arc<Notify>,
+}
+
+/// Coalesced pending events for one consumer.
+///
+/// Each event kind occupies a single slot so bursts never overflow
+/// and [`Event::Ready`] can never be dropped.
+#[derive(Default)]
+struct PendingEvents {
+    ready: bool,
+    requests_changed: bool,
+    voltage_changed: Option<Voltage>,
+}
+
+impl PendingEvents {
+    fn push(&mut self, event: Event) {
+        match event {
+            Event::Ready => self.ready = true,
+            Event::RequestsChanged => self.requests_changed = true,
+            Event::VoltageChanged(voltage) => self.voltage_changed = Some(voltage),
+        }
+    }
+
+    /// Pops the highest-priority pending event.
+    ///
+    /// Returns [`Event::Ready`] first, then [`Event::RequestsChanged`],
+    /// then [`Event::VoltageChanged`].
+    fn pop(&mut self) -> Option<Event> {
+        if mem::take(&mut self.ready) {
+            return Some(Event::Ready);
+        }
+        if mem::take(&mut self.requests_changed) {
+            return Some(Event::RequestsChanged);
+        }
+        self.voltage_changed.take().map(Event::VoltageChanged)
+    }
 }
 
 /// The driver, and what the regulator knows of the chip's state.

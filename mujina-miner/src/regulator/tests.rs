@@ -609,8 +609,8 @@ async fn a_failed_write_tells_the_others_that_the_request_is_back() {
 
     a.set_voltage(mv(1250)..=mv(1300)).await.unwrap_err();
 
-    // One for the request and one for its return.
-    assert_eq!(next_event(&mut b).await, Some(Event::RequestsChanged));
+    // The request and its rollback coalesce into one RequestsChanged
+    // while `b` has not read between them.
     assert_eq!(next_event(&mut b).await, Some(Event::RequestsChanged));
     assert_eq!(next_event(&mut b).await, None);
 }
@@ -850,17 +850,21 @@ async fn a_dropped_consumer_tells_the_others() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_consumer_that_falls_behind_hears_requests_changed_once() {
+async fn a_consumer_that_falls_behind_coalesces_events_to_the_latest_state() {
     let (regulator, _chip) = rail();
     let mut busy = regulator.consumer("busy");
     let mut behind = regulator.consumer("behind");
 
-    // More changes than a regulator would keep for one consumer.
+    // More changes than a bounded queue would keep for one consumer.
     for step in 1..=300 {
         busy.set_voltage(mv(1000 + step)..=mv(1300)).await.unwrap();
     }
 
     assert_eq!(next_event(&mut behind).await, Some(Event::RequestsChanged));
+    assert_eq!(
+        next_event(&mut behind).await,
+        Some(Event::VoltageChanged(mv(1300)))
+    );
     assert_eq!(next_event(&mut behind).await, None);
     assert_eq!(behind.voltage(), mv(1300));
 }
@@ -976,4 +980,230 @@ async fn a_refusal_shows_as_text_what_was_asked_and_what_is_left() {
     for voltage in [mv(1400), mv(1500), mv(1000), mv(1300)] {
         assert!(text.contains(&voltage.to_string()), "{text}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sync_resets_enables_so_consumers_write_enable_again_after_ready() {
+    let (regulator, chip) = rail();
+    let mut a = regulator.consumer("a");
+    a.set_voltage(mv(1200)..=mv(1300)).await.unwrap();
+    a.enable().await.unwrap();
+    assert!(a.is_enabled());
+    let before_sync = chip.writes().len();
+
+    // Simulate power loss and chip re-init (which leaves the chip off
+    // while the regulator previously recorded it on).
+    regulator.sync().await.unwrap();
+
+    assert!(!regulator.is_enabled());
+    assert!(!a.is_enabled());
+    assert_eq!(next_event(&mut a).await, Some(Event::Ready));
+
+    // Re-enabling after Ready must write Enable to the driver.
+    a.enable().await.unwrap();
+    assert!(a.is_enabled());
+    assert_eq!(
+        chip.writes()[before_sync..],
+        [Write::SetPoint(mv(1200)), Write::Enable]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sync_does_not_sleep_when_output_is_known_off() {
+    let (regulator, chip) = rail();
+    let mut a = regulator.consumer("a");
+    chip.turn(Health::NotReady);
+    a.set_voltage(mv(1200)..=mv(1300)).await.unwrap();
+
+    chip.turn(Health::Ready);
+    let start = Instant::now();
+    regulator.sync().await.unwrap();
+
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn event_ready_is_never_dropped_and_pops_first_under_burst() {
+    let (regulator, _chip) = rail();
+    let mut busy = regulator.consumer("busy");
+    let mut listener = regulator.consumer("listener");
+
+    for step in 1..=100 {
+        busy.set_voltage(mv(1000 + step)..=mv(1300)).await.unwrap();
+    }
+    regulator.sync().await.unwrap();
+    for step in 101..=200 {
+        busy.set_voltage(mv(1000 + step)..=mv(1300)).await.unwrap();
+    }
+
+    assert_eq!(next_event(&mut listener).await, Some(Event::Ready));
+    assert_eq!(
+        next_event(&mut listener).await,
+        Some(Event::RequestsChanged)
+    );
+    assert_eq!(
+        next_event(&mut listener).await,
+        Some(Event::VoltageChanged(mv(1200)))
+    );
+    assert_eq!(next_event(&mut listener).await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_enable_during_set_point_write_does_not_strand_enabled() {
+    struct SlowSetVoltage {
+        on: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for SlowSetVoltage {
+        async fn set_voltage(&mut self, _voltage: Voltage) -> Result<(), DriverError> {
+            sleep(Duration::from_millis(10)).await;
+            Ok(())
+        }
+
+        async fn enable(&mut self) -> Result<(), DriverError> {
+            self.on.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn disable(&mut self) -> Result<(), DriverError> {
+            self.on.store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let constraints = Constraints {
+        voltage: mv(1000)..=mv(1300),
+        ramp_rate: RAMP_RATE,
+        turn_on_time: TURN_ON_TIME,
+    };
+    let regulator = Regulator::new(Box::new(SlowSetVoltage { on: on.clone() }), constraints);
+    let mut a = regulator.consumer("a");
+    let mut b = regulator.consumer("b");
+
+    // Cancel enable() while follow_requests() is suspended inside
+    // set_voltage().
+    let gave_up = timeout(Duration::from_millis(1), a.enable()).await;
+    assert!(gave_up.is_err());
+    assert!(!on.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!regulator.is_enabled());
+    assert!(!a.is_enabled());
+
+    // Another consumer can turn the rail on and off cleanly without `a`
+    // keeping it stranded on.
+    b.enable().await.unwrap();
+    assert!(on.load(std::sync::atomic::Ordering::SeqCst));
+    b.disable().await.unwrap();
+    assert!(!on.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_an_idle_consumer_writes_nothing() {
+    let (regulator, chip) = rail();
+    let idle = regulator.consumer("idle");
+
+    drop(idle);
+    let_the_drop_finish().await;
+
+    assert_eq!(chip.writes(), []);
+}
+
+#[test]
+fn a_consumer_enabled_and_dropped_outside_a_runtime_turns_off_on_next_call() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    // Case 1: reconciled by a subsequent request().
+    let (regulator, chip) = rail();
+    let mut going = regulator.consumer("going");
+    let mut staying = regulator.consumer("staying");
+    runtime.block_on(going.enable()).unwrap();
+    assert!(chip.is_on());
+
+    drop(going);
+    assert!(chip.is_on());
+
+    runtime
+        .block_on(staying.set_voltage(mv(1100)..=mv(1200)))
+        .unwrap();
+    assert!(!chip.is_on());
+
+    // Case 2: reconciled by a subsequent sync().
+    let (regulator2, chip2) = rail();
+    let mut going2 = regulator2.consumer("going2");
+    runtime.block_on(going2.enable()).unwrap();
+    assert!(chip2.is_on());
+
+    drop(going2);
+    assert!(chip2.is_on());
+
+    runtime.block_on(regulator2.sync()).unwrap();
+    assert!(!chip2.is_on());
+}
+
+#[tokio::test(start_paused = true)]
+async fn voltage_changed_fires_only_when_hardware_write_succeeds() {
+    let (regulator, chip) = rail();
+    let mut a = regulator.consumer("a");
+    let mut b = regulator.consumer("b");
+    chip.turn(Health::NotReady);
+
+    // While NotReady, the request is recorded and RequestsChanged is
+    // sent. VoltageChanged does not fire because the chip is not
+    // written.
+    a.set_voltage(mv(1200)..=mv(1300)).await.unwrap();
+    assert_eq!(a.voltage(), mv(1200));
+    assert_eq!(next_event(&mut b).await, Some(Event::RequestsChanged));
+    assert_eq!(next_event(&mut b).await, None);
+
+    // Once Ready, sync() writes the chip and emits Ready and
+    // VoltageChanged.
+    chip.turn(Health::Ready);
+    regulator.sync().await.unwrap();
+    assert_eq!(next_event(&mut b).await, Some(Event::Ready));
+    assert_eq!(
+        next_event(&mut b).await,
+        Some(Event::VoltageChanged(mv(1200)))
+    );
+    assert_eq!(next_event(&mut b).await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn consumer_exposes_available_range_and_enabled_state() {
+    let (regulator, _chip) = rail();
+    let mut a = regulator.consumer("a");
+    let b = regulator.consumer("b");
+
+    assert!(!a.is_enabled());
+    assert_eq!(a.available(), mv(1000)..=mv(1300));
+
+    a.set_voltage(mv(1100)..=mv(1200)).await.unwrap();
+    assert_eq!(b.available(), mv(1100)..=mv(1200));
+    assert_eq!(a.available(), mv(1000)..=mv(1300));
+
+    a.enable().await.unwrap();
+    assert!(a.is_enabled());
+    assert!(b.is_enabled());
+
+    a.disable().await.unwrap();
+    assert!(!a.is_enabled());
+    assert!(!b.is_enabled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn out_of_bounds_clamping_changes_do_not_emit_spurious_requests_changed() {
+    let (regulator, _chip) = rail();
+    let mut a = regulator.consumer("a");
+    let mut b = regulator.consumer("b");
+
+    a.set_voltage(mv(500)..=mv(2000)).await.unwrap();
+    assert_eq!(next_event(&mut b).await, Some(Event::RequestsChanged));
+    assert_eq!(next_event(&mut b).await, None);
+
+    // Both clamp to the same 1000--1300 mV range, so nothing changes.
+    a.set_voltage(mv(600)..=mv(1900)).await.unwrap();
+    assert_eq!(next_event(&mut b).await, None);
 }

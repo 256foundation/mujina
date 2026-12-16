@@ -1,9 +1,9 @@
 //! A consumer's handle on a regulator.
 
-use std::future;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 
 use super::constraints::Constraints;
 use super::core::Regulator;
@@ -26,7 +26,7 @@ use crate::types::Voltage;
 pub struct Consumer {
     regulator: Regulator,
     id: ConsumerId,
-    events: mpsc::Receiver<Event>,
+    notify: Arc<Notify>,
 }
 
 impl Consumer {
@@ -111,27 +111,36 @@ impl Consumer {
         self.regulator.voltage()
     }
 
+    /// Returns whether the output is on, as the regulator records it.
+    ///
+    /// See [`Regulator::is_enabled`].
+    pub fn is_enabled(&self) -> bool {
+        self.regulator.is_enabled()
+    }
+
+    /// Returns the voltage range left to this consumer.
+    ///
+    /// This is the range allowed by the constraints and the other
+    /// consumers. See [`Regulator::available_to`].
+    pub fn available(&self) -> RangeInclusive<Voltage> {
+        self.regulator.available_to(self.id)
+    }
+
     /// Returns the next event from the regulator.
     ///
     /// Cancel safe, so it may be a branch of `tokio::select!`.
     ///
-    /// Each consumer has a queue of its own, which only the changes
-    /// of the others and of the regulator fill. The queue is
-    /// bounded, so a consumer that never reads costs a few events.
-    /// One that falls behind loses those it has not read and gets a
-    /// single [`Event::RequestsChanged`] in their place. It then
-    /// reads [`voltage`](Self::voltage) for the present set point.
+    /// Pending events coalesce per event kind rather than queueing,
+    /// so bursts cannot overflow or drop [`Event::Ready`]. When more
+    /// than one kind is pending, [`Event::Ready`] is returned first,
+    /// followed by [`Event::RequestsChanged`], then the latest
+    /// [`Event::VoltageChanged`].
     pub async fn event(&mut self) -> Event {
-        if self.regulator.take_behind(self.id) {
-            // The events still queued are as stale as the lost ones.
-            while self.events.try_recv().is_ok() {}
-            return Event::RequestsChanged;
-        }
-        match self.events.recv().await {
-            Some(event) => event,
-            // Unreachable while this handle keeps its entry in the
-            // regulator, and with it the sender, alive.
-            None => future::pending().await,
+        loop {
+            if let Some(event) = self.regulator.take_event(self.id) {
+                return event;
+            }
+            self.notify.notified().await;
         }
     }
 
@@ -142,11 +151,11 @@ impl Consumer {
         self.id
     }
 
-    pub(super) fn new(regulator: Regulator, id: ConsumerId, events: mpsc::Receiver<Event>) -> Self {
+    pub(super) fn new(regulator: Regulator, id: ConsumerId, notify: Arc<Notify>) -> Self {
         Self {
             regulator,
             id,
-            events,
+            notify,
         }
     }
 }

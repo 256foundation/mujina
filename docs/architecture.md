@@ -88,6 +88,16 @@ adapter that tunnels I2C over the board's management protocol, or a
 mock in tests. The EMC2101 fan controller driver runs unchanged on any
 board that has one.
 
+A **regulator** has more than one consumer. The hash thread needs
+enough voltage for its clock, and a client may bound what the thread
+gets. The `regulator` module puts one `Regulator` between them and the
+regulator chip's driver, after the Linux kernel's regulator framework.
+Each consumer asks for a range of voltage. The regulator sets the
+lowest voltage that satisfies all consumers, refuses a request that
+leaves no valid voltage, and alone writes the chip. A board builds one
+from the chip's driver and its own hardware limits, and gives each
+consumer (such as the hash thread and the API client) a handle.
+
 **Mgmt-MCU services** live on the board's management MCU itself, not
 on separate chips: GPIO pins, status LEDs, ADC channels. Their drivers
 still use hw_traits for testability, but the trait implementations
@@ -179,8 +189,10 @@ returns the subtree at the path. A read of a path with a `*` returns a
 flat document instead, with the value of each attribute the path
 matches keyed by its full path. A write sets a setting, and the
 component that attached the setting acts on the new value. A Bitaxe
-applies a new fan duty this way. See [REST API](api.md) for the paths
-and the configuration layers behind a setting.
+applies a new fan duty this way. A client's bounds on a core voltage
+become one more request to that board's regulator, beside the hash
+thread's. See [REST API](api.md) for the paths and the configuration
+layers behind a setting.
 
 Two documents are not in the tree yet. The scheduler publishes the
 miner's totals and its job sources on a telemetry channel, which the
