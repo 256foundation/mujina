@@ -4,6 +4,12 @@
 //! pattern of `std::time::Duration`. Convert on access via the unit-
 //! specific methods.
 
+use std::fmt;
+
+use serde_json::Value;
+
+use crate::systree::{AttributeValue, SettingValue, ValueError};
+
 /// Frequency in Hz.
 ///
 /// A unit-aware frequency type. Stores Hz internally for precision;
@@ -28,9 +34,13 @@ impl Frequency {
 
     /// Creates a frequency from MHz.
     pub const fn from_mhz(mhz: f32) -> Self {
-        Self {
-            hz: (mhz * 1_000_000.0) as u64,
-        }
+        let scaled = mhz as f64 * 1_000_000.0;
+        let hz = if scaled > 0.0 {
+            (scaled + 0.5) as u64
+        } else {
+            0
+        };
+        Self { hz }
     }
 
     /// Returns the frequency in Hz.
@@ -38,9 +48,14 @@ impl Frequency {
         self.hz
     }
 
-    /// Returns the frequency in kHz.
+    /// Returns the frequency in kHz, saturating at `u32::MAX`.
     pub const fn khz(&self) -> u32 {
-        (self.hz / 1_000) as u32
+        let khz = self.hz / 1_000;
+        if khz > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            khz as u32
+        }
     }
 
     /// Returns the frequency in MHz.
@@ -49,8 +64,46 @@ impl Frequency {
     }
 }
 
+/// Renders in Hz, so a name takes the `_hz` suffix.
+impl AttributeValue for Frequency {
+    const UNIT: Option<&'static str> = Some("hz");
+
+    fn to_json(&self) -> Value {
+        Value::from(self.hz())
+    }
+}
+
+impl SettingValue for Frequency {
+    fn from_json(value: &Value) -> Result<Self, ValueError> {
+        if let Some(hz) = value.as_u64() {
+            return Ok(Self::from_hz(hz));
+        }
+        // A YAML or JSON writer may put a whole number of Hz down as
+        // a float, as in 400000000.0 or 4e8.
+        if let Some(hz) = value.as_f64() {
+            if !hz.is_finite() || hz >= u64::MAX as f64 {
+                return Err(ValueError::Rejected(format!(
+                    "{hz} is out of range for a frequency"
+                )));
+            }
+            if hz >= 0.0 && hz.fract() == 0.0 {
+                return Ok(Self::from_hz(hz as u64));
+            }
+        }
+        Err(ValueError::WrongType("a frequency in whole Hz"))
+    }
+}
+
+impl fmt::Display for Frequency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.2} MHz", self.mhz())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -78,6 +131,25 @@ mod tests {
     }
 
     #[test]
+    fn what_it_renders_reads_back_as_the_same_frequency() {
+        let frequency = Frequency::from_hz(487_500_000);
+
+        let read = Frequency::from_json(&frequency.to_json()).expect("a frequency");
+        assert_eq!(read, frequency);
+    }
+
+    #[test]
+    fn reads_a_whole_number_of_hz_written_as_a_float() {
+        let read = |value| Frequency::from_json(&value).ok();
+
+        assert_eq!(read(json!(400_000_000.0)), Some(Frequency::from_mhz(400.0)));
+        assert_eq!(read(json!(4e8)), Some(Frequency::from_mhz(400.0)));
+        assert_eq!(read(json!(400_000_000.5)), None);
+        assert_eq!(read(json!(-1.0)), None);
+        assert_eq!(read(json!("fast")), None);
+    }
+
+    #[test]
     fn fractional_mhz() {
         let freq = Frequency::from_mhz(62.5);
         assert_eq!(freq.hz(), 62_500_000);
@@ -95,5 +167,30 @@ mod tests {
     fn default_is_zero() {
         let freq = Frequency::default();
         assert_eq!(freq.hz(), 0);
+    }
+
+    #[test]
+    fn from_mhz_rounds_to_nearest_hz() {
+        // 0.29 in f32 is slightly below 0.29; rounding produces
+        // 290_000 Hz.
+        assert_eq!(Frequency::from_mhz(0.29).hz(), 290_000);
+        assert_eq!(Frequency::from_mhz(-1.0).hz(), 0);
+    }
+
+    #[test]
+    fn khz_saturates_on_overflow() {
+        assert_eq!(Frequency::from_hz(u64::MAX).khz(), u32::MAX);
+    }
+
+    #[test]
+    fn rejects_overflowing_json_numbers() {
+        assert!(matches!(
+            Frequency::from_json(&json!(1e40)),
+            Err(ValueError::Rejected(_))
+        ));
+        assert!(matches!(
+            Frequency::from_json(&json!(2e19)),
+            Err(ValueError::Rejected(_))
+        ));
     }
 }

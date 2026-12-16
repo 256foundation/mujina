@@ -5,6 +5,12 @@
 //! negative voltages represent correctly. Convert on access via the
 //! unit-specific methods.
 
+use std::fmt;
+
+use serde_json::Value;
+
+use crate::systree::{AttributeValue, SettingValue, ValueError};
+
 /// Voltage in microvolts.
 ///
 /// A unit-aware voltage type. Stores microvolts internally for
@@ -30,9 +36,13 @@ impl Voltage {
 
     /// Creates a voltage from volts.
     pub const fn from_volts(volts: f32) -> Self {
-        Self {
-            uv: (volts * 1_000_000.0) as i64,
-        }
+        let scaled = volts as f64 * 1_000_000.0;
+        let uv = if scaled >= 0.0 {
+            (scaled + 0.5) as i64
+        } else {
+            (scaled - 0.5) as i64
+        };
+        Self { uv }
     }
 
     /// Returns the voltage in microvolts.
@@ -40,9 +50,16 @@ impl Voltage {
         self.uv
     }
 
-    /// Returns the voltage in millivolts.
+    /// Returns the voltage in millivolts, saturating at `i32` bounds.
     pub const fn mv(&self) -> i32 {
-        (self.uv / 1_000) as i32
+        let mv = self.uv / 1_000;
+        if mv > i32::MAX as i64 {
+            i32::MAX
+        } else if mv < i32::MIN as i64 {
+            i32::MIN
+        } else {
+            mv as i32
+        }
     }
 
     /// Returns the voltage in volts.
@@ -51,8 +68,40 @@ impl Voltage {
     }
 }
 
+/// Renders in volts, so a name takes the `_v` suffix.
+impl AttributeValue for Voltage {
+    const UNIT: Option<&'static str> = Some("v");
+
+    fn to_json(&self) -> Value {
+        Value::from(self.uv as f64 / 1_000_000.0)
+    }
+}
+
+impl SettingValue for Voltage {
+    fn from_json(value: &Value) -> Result<Self, ValueError> {
+        let Some(volts) = value.as_f64() else {
+            return Err(ValueError::WrongType("a voltage in volts"));
+        };
+        let uv = (volts * 1_000_000.0).round();
+        if !uv.is_finite() || uv < i64::MIN as f64 || uv >= i64::MAX as f64 {
+            return Err(ValueError::Rejected(format!(
+                "{volts} is out of range for a voltage"
+            )));
+        }
+        Ok(Self::from_uv(uv as i64))
+    }
+}
+
+impl fmt::Display for Voltage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.3} V", self.volts())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -102,5 +151,49 @@ mod tests {
     fn default_is_zero() {
         let v = Voltage::default();
         assert_eq!(v.uv(), 0);
+    }
+
+    #[test]
+    fn renders_as_the_decimal_volts_it_holds() {
+        assert_eq!(Voltage::from_mv(1_150).to_json(), json!(1.15));
+    }
+
+    #[test]
+    fn what_it_renders_reads_back_as_the_same_voltage() {
+        for uv in (800_000..=1_400_000).step_by(100) {
+            let voltage = Voltage::from_uv(uv);
+            let read = Voltage::from_json(&voltage.to_json()).expect("a voltage");
+            assert_eq!(read, voltage);
+        }
+    }
+
+    #[test]
+    fn from_volts_rounds_to_nearest_microvolt() {
+        // 0.29 in f32 is slightly below 0.29; rounding produces
+        // 290_000 uV.
+        assert_eq!(Voltage::from_volts(0.29).uv(), 290_000);
+        assert_eq!(Voltage::from_volts(-0.29).uv(), -290_000);
+    }
+
+    #[test]
+    fn mv_saturates_on_overflow() {
+        assert_eq!(Voltage::from_uv(i64::MAX).mv(), i32::MAX);
+        assert_eq!(Voltage::from_uv(i64::MIN).mv(), i32::MIN);
+    }
+
+    #[test]
+    fn rejects_overflowing_json_numbers() {
+        assert!(matches!(
+            Voltage::from_json(&json!(1e40)),
+            Err(ValueError::Rejected(_))
+        ));
+        assert!(matches!(
+            Voltage::from_json(&json!(-1e40)),
+            Err(ValueError::Rejected(_))
+        ));
+        assert!(matches!(
+            Voltage::from_json(&json!(1e15)),
+            Err(ValueError::Rejected(_))
+        ));
     }
 }

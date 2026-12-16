@@ -50,7 +50,14 @@ impl AttributeValue for f32 {
 
 impl SettingValue for f32 {
     fn from_json(value: &Value) -> Result<Self, ValueError> {
-        serde_json::from_value(value.clone()).map_err(|_| ValueError::WrongType("f32"))
+        let Some(n) = value.as_f64() else {
+            return Err(ValueError::WrongType("f32"));
+        };
+        let narrowed = n as f32;
+        if !narrowed.is_finite() {
+            return Err(ValueError::Rejected(format!("{n} is out of range for f32")));
+        }
+        Ok(narrowed)
     }
 }
 
@@ -80,5 +87,29 @@ impl<T: SettingValue> SettingValue for Option<T> {
             Value::Null => Ok(None),
             value => T::from_json(value).map(Some),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn f32_rejects_overflowing_json_numbers() {
+        assert_eq!(f32::from_json(&json!(1.25)).unwrap(), 1.25);
+        assert!(matches!(
+            f32::from_json(&json!(1e40)),
+            Err(ValueError::Rejected(_))
+        ));
+        assert!(matches!(
+            f32::from_json(&json!(-1e40)),
+            Err(ValueError::Rejected(_))
+        ));
+        assert!(matches!(
+            f32::from_json(&json!("nope")),
+            Err(ValueError::WrongType("f32"))
+        ));
     }
 }

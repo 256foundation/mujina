@@ -2,8 +2,12 @@
 
 mod conversions;
 
-use serde::{Deserialize, Serialize};
 use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::systree::{AttributeValue, SettingValue, ValueError};
 
 /// Temperature in degrees Celsius.
 ///
@@ -36,8 +40,34 @@ impl fmt::Display for Temperature {
     }
 }
 
+/// Renders in degrees Celsius, so a name takes the `_c` suffix.
+impl AttributeValue for Temperature {
+    const UNIT: Option<&'static str> = Some("c");
+
+    fn to_json(&self) -> Value {
+        self.as_degrees_c().to_json()
+    }
+}
+
+impl SettingValue for Temperature {
+    fn from_json(value: &Value) -> Result<Self, ValueError> {
+        let Some(degrees) = value.as_f64() else {
+            return Err(ValueError::WrongType("a temperature in degrees Celsius"));
+        };
+        let narrowed = degrees as f32;
+        if !narrowed.is_finite() {
+            return Err(ValueError::Rejected(format!(
+                "{degrees} is out of range for a temperature"
+            )));
+        }
+        Ok(Self::from_celsius(narrowed))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -64,5 +94,31 @@ mod tests {
         let t = Temperature::from_celsius(-40.0);
         assert_eq!(t.as_degrees_c(), -40.0);
         assert_eq!(t.to_string(), "-40.0 C");
+    }
+
+    #[test]
+    fn renders_as_the_decimal_degrees_it_holds() {
+        assert_eq!(Temperature::from_celsius(61.3).to_json(), json!(61.3));
+    }
+
+    #[test]
+    fn what_it_renders_reads_back_as_the_same_temperature() {
+        for tenths in -400..=1_250 {
+            let temperature = Temperature::from_celsius(tenths as f32 / 10.0);
+            let read = Temperature::from_json(&temperature.to_json()).expect("a temperature");
+            assert_eq!(read, temperature);
+        }
+    }
+
+    #[test]
+    fn rejects_overflowing_json_numbers() {
+        assert!(matches!(
+            Temperature::from_json(&json!(1e40)),
+            Err(ValueError::Rejected(_))
+        ));
+        assert!(matches!(
+            Temperature::from_json(&json!(-1e40)),
+            Err(ValueError::Rejected(_))
+        ));
     }
 }
