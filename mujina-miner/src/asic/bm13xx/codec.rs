@@ -10,6 +10,7 @@ use std::{fmt, io};
 use tokio_util::codec::{Decoder, Encoder};
 
 use super::command::{JobCommand, RegisterCommand};
+use super::error::ProtocolError;
 use super::register::ChipModel;
 use super::response::Response;
 use crate::asic::bm13xx::crc::{crc5, crc5_is_valid, crc16};
@@ -30,6 +31,7 @@ impl Encoder<RegisterCommand> for FrameCodec {
 
     fn encode(&mut self, command: RegisterCommand, dst: &mut BytesMut) -> Result<(), Self::Error> {
         const PREAMBLE: [u8; 2] = [0x55, 0xaa];
+        let frame_start = dst.len();
         dst.put_slice(&PREAMBLE);
 
         let start_pos = dst.len();
@@ -37,10 +39,11 @@ impl Encoder<RegisterCommand> for FrameCodec {
         let crc = crc5(&dst[start_pos..]);
         dst.put_u8(crc);
 
+        let frame = &dst[frame_start..];
         trace!(
             cmd = ?command,
-            bytes = dst.len(),
-            frame = %HexBytes(dst.as_ref()),
+            bytes = frame.len(),
+            frame = %HexBytes(frame),
             "TX BM13xx"
         );
 
@@ -53,6 +56,7 @@ impl Encoder<JobCommand> for FrameCodec {
 
     fn encode(&mut self, command: JobCommand, dst: &mut BytesMut) -> Result<(), Self::Error> {
         const PREAMBLE: [u8; 2] = [0x55, 0xaa];
+        let frame_start = dst.len();
         dst.put_slice(&PREAMBLE);
 
         let start_pos = dst.len();
@@ -60,10 +64,11 @@ impl Encoder<JobCommand> for FrameCodec {
         let crc = crc16(&dst[start_pos..]);
         dst.put_slice(&crc.to_be_bytes());
 
+        let frame = &dst[frame_start..];
         trace!(
             cmd = ?command,
-            bytes = dst.len(),
-            frame = %HexBytes(dst.as_ref()),
+            bytes = frame.len(),
+            frame = %HexBytes(frame),
             "TX BM13xx"
         );
 
@@ -76,75 +81,77 @@ impl Decoder for FrameCodec {
     type Error = io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        // Return Ok(Item) with a valid frame, or Ok(None) if to be called again, potentially with
-        // more data. Returning an Error causes the stream to be terminated, so don't do that.
+        // Return Ok(Some) with a decoded frame, or Ok(None) when the
+        // buffer contains less than a frame. Never return an error,
+        // which would end the stream.
         //
-        // There are three cases:
-        //
-        // 1. More data needed
-        // 2. Invalid frame
-        // 3. Valid frame
-        //
-        // In the case of an invalid frame, consume the first byte and request another call by
-        // returning Ok(None). In the case of a valid frame, consume that frame's worth of bytes.
+        // Treat bytes that fail CRC5 or pass with an unknown response
+        // type as false sync, skip one byte, and keep scanning. Drop a
+        // whole frame when the response type is known but decoding
+        // fails. Continue scanning within this call rather than
+        // returning Ok(None) early, because the framed reader waits for
+        // more bytes after Ok(None) and would leave buffered frames
+        // unread until more data arrived.
 
         const PREAMBLE: [u8; 2] = [0xaa, 0x55];
-        // All BM13xx responses are 11 bytes (2 preamble + 9 data)
-        const FRAME_LEN: usize = PREAMBLE.len() + 9;
-        const CALL_AGAIN: Result<Option<Response>, io::Error> = Ok(None);
+        // Post-configuration BM13xx responses are 11 bytes (2 preamble
+        // + 9 data).
+        const BODY_LEN: usize = 9;
+        const FRAME_LEN: usize = PREAMBLE.len() + BODY_LEN;
 
-        if src.len() < FRAME_LEN {
-            return CALL_AGAIN;
-        }
-
-        // Check preamble without consuming the buffer
-        if src[0] != PREAMBLE[0] {
-            src.advance(1);
-            return CALL_AGAIN;
-        }
-
-        if src[1] != PREAMBLE[1] {
-            src.advance(1);
-            return CALL_AGAIN;
-        }
-
-        // Validate CRC5 over the entire frame (excluding preamble)
-        // CRC5 is computed over the 9 data bytes after the preamble
-        if !crc5_is_valid(&src[2..FRAME_LEN]) {
-            trace!(
-                "Frame sync lost: CRC5 failed for potential frame at position 0. Searching for next frame..."
-            );
-            src.advance(1);
-            return CALL_AGAIN;
-        }
-
-        // We have a valid frame with correct CRC
-        // Save the frame bytes before consuming
-        let frame_bytes = src[..FRAME_LEN].to_vec();
-
-        // Create a buffer for decoding
-        let mut decode_buf = BytesMut::from(&src[..FRAME_LEN]);
-        decode_buf.advance(2); // Skip preamble for Response::decode
-
-        match Response::decode(&mut decode_buf, self.model) {
-            Ok(response) => {
-                // Only advance if decode was successful
-                src.advance(FRAME_LEN);
-
-                // Log the received frame for debugging
-                trace!(
-                    resp = ?response,
-                    bytes = FRAME_LEN,
-                    frame = %HexBytes(&frame_bytes),
-                    "RX BM13xx"
-                );
-                Ok(Some(response))
+        loop {
+            if src.len() < FRAME_LEN {
+                return Ok(None);
             }
-            Err(err) => {
-                warn!("Failed to decode response: {}", err);
-                // Advance by 1 to try to find next valid frame
+
+            if src[..PREAMBLE.len()] != PREAMBLE {
                 src.advance(1);
-                CALL_AGAIN
+                continue;
+            }
+
+            // CRC5 covers the 9 data bytes after the preamble
+            if !crc5_is_valid(&src[PREAMBLE.len()..FRAME_LEN]) {
+                trace!(
+                    "Frame sync lost: CRC5 failed at the preamble. Searching for the next frame"
+                );
+                src.advance(1);
+                continue;
+            }
+
+            let frame_bytes: [u8; FRAME_LEN] = src[..FRAME_LEN]
+                .try_into()
+                .expect("checked src.len() >= FRAME_LEN");
+            let body: &[u8; BODY_LEN] = frame_bytes[PREAMBLE.len()..]
+                .try_into()
+                .expect("FRAME_LEN == PREAMBLE.len() + BODY_LEN");
+
+            match Response::decode(body, self.model) {
+                Ok(response) => {
+                    src.advance(FRAME_LEN);
+                    trace!(
+                        resp = ?response,
+                        bytes = FRAME_LEN,
+                        frame = %HexBytes(&frame_bytes),
+                        "RX BM13xx"
+                    );
+                    return Ok(Some(response));
+                }
+                Err(ProtocolError::InvalidResponseType(type_repr)) => {
+                    trace!(
+                        response_type = type_repr,
+                        frame = %HexBytes(&frame_bytes),
+                        "False frame sync: unknown response type. Searching for the next frame"
+                    );
+                    src.advance(1);
+                }
+                Err(err) => {
+                    src.advance(FRAME_LEN);
+                    warn!(
+                        error = %err,
+                        frame = %HexBytes(&frame_bytes),
+                        "Dropping a response the codec cannot decode"
+                    );
+                }
             }
         }
     }

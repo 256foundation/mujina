@@ -3,8 +3,6 @@
 //! BM13xx chips send back two kinds of frames: replies to register
 //! reads, and nonce reports when a chip finds passing work.
 
-use bitvec::prelude::*;
-use bytes::{Buf, BytesMut};
 use num_enum::TryFromPrimitive;
 
 use super::register::{ChipModel, Register, RegisterAddress};
@@ -90,25 +88,14 @@ impl NonceFields {
 }
 
 impl Response {
-    pub(super) fn decode(
-        bytes: &mut BytesMut,
-        model: ChipModel,
-    ) -> Result<Response, ProtocolError> {
-        let type_and_crc = bytes[bytes.len() - 1].view_bits::<Lsb0>();
-        let type_repr = type_and_crc[5..].load::<u8>();
+    pub(super) fn decode(body: &[u8; 9], model: ChipModel) -> Result<Response, ProtocolError> {
+        let type_repr = body[8] >> 5;
 
         match ResponseType::try_from(type_repr).ok() {
             Some(ResponseType::ReadRegister) => {
-                let value_bytes = bytes.split_to(4);
-                let value: [u8; 4] =
-                    value_bytes[..]
-                        .try_into()
-                        .map_err(|_| ProtocolError::BufferTooSmall {
-                            need: 4,
-                            have: value_bytes.len(),
-                        })?;
-                let chip_address = bytes.get_u8();
-                let register_address_repr = bytes.get_u8();
+                let value = [body[0], body[1], body[2], body[3]];
+                let chip_address = body[4];
+                let register_address_repr = body[5];
 
                 if let Ok(register_address) = RegisterAddress::try_from(register_address_repr) {
                     let register = Register::decode(register_address, value)?;
@@ -121,17 +108,16 @@ impl Response {
                 }
             }
             Some(ResponseType::Nonce) => {
-                // Nonce response format (11 bytes total, including preamble):
-                // Already consumed: preamble (2 bytes)
-                // Remaining: nonce(4) + excess_difficulty(1) + result_header(1) + version(2) + crc(1)
-                let nonce = bytes.get_u32_le();
-                let excess_difficulty = bytes.get_u8();
-                let result_header = bytes.get_u8();
+                // Nonce response body (9 bytes after the 2-byte
+                // preamble): nonce(4) + excess_difficulty(1) +
+                // result_header(1) + version(2) + type_and_crc(1).
+                let nonce = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                let excess_difficulty = body[4];
+                let result_header = body[5];
 
                 // Version rolling field: 2 bytes, big-endian
                 // Occupies bits 28-13 of block version when shifted left 13
-                let version = GeneralPurposeBits::new(bytes.get_u16());
-                // CRC already consumed
+                let version = GeneralPurposeBits::new(u16::from_be_bytes([body[6], body[7]]));
 
                 // The result header packs the job id above the subcore
                 // id, split per model: BM1362 and BM1366 use a 5-bit
@@ -245,19 +231,108 @@ mod tests {
         codec.decode(&mut buf).expect("Failed to decode frame")
     }
 
+    /// A chip id reply from the Bitaxe capture, with its preamble.
+    const CHIP_ID_FRAME: [u8; 11] = [
+        0xaa, 0x55, 0x13, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    ];
+
+    /// Computes the CRC5 for a response body whose last byte stores
+    /// the response type in its top three bits.
+    fn with_crc5(mut body: [u8; 9]) -> [u8; 9] {
+        let type_bits = body[8] & 0xe0;
+        body[8] = (0..32)
+            .map(|crc| type_bits | crc)
+            .find(|&last| {
+                body[8] = last;
+                crc5_is_valid(&body)
+            })
+            .expect("some five-bit value satisfies the CRC");
+        body
+    }
+
+    #[test]
+    fn decoder_drops_an_undecodable_frame_whole() {
+        // A CRC-valid chip id reply with an unknown model, ahead of a
+        // good reply in the same buffer.
+        let unknown_chip = with_crc5([0x12, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let mut buf = BytesMut::from(&[0xaa, 0x55][..]);
+        buf.put_slice(&unknown_chip);
+        buf.put_slice(&CHIP_ID_FRAME);
+        let mut codec = FrameCodec::new(ChipModel::BM1370);
+
+        let response = codec.decode(&mut buf).unwrap();
+
+        assert!(matches!(response, Some(Response::ReadRegister(_))));
+        assert!(buf.is_empty(), "both frames are consumed");
+    }
+
+    #[test]
+    fn decoder_drops_unknown_register_address_whole() {
+        // A CRC-valid register reply for an unmodeled register address
+        // (0xfe), ahead of a good reply in the same buffer.
+        let unknown_reg = with_crc5([0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x00, 0x00, 0x00]);
+        let mut buf = BytesMut::from(&[0xaa, 0x55][..]);
+        buf.put_slice(&unknown_reg);
+        buf.put_slice(&CHIP_ID_FRAME);
+        let mut codec = FrameCodec::new(ChipModel::BM1370);
+
+        let response = codec.decode(&mut buf).unwrap();
+
+        assert!(matches!(response, Some(Response::ReadRegister(_))));
+        assert!(buf.is_empty(), "both frames are consumed");
+    }
+
     #[test]
     fn reject_register_response_with_unknown_chip_id() {
         // A ChipId register read response whose id bytes match no
         // supported model; body only, preamble stripped as
         // Response::decode expects
-        let mut buf = BytesMut::from(&[0x12, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00][..]);
+        let body = [0x12, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
 
-        let result = Response::decode(&mut buf, ChipModel::BM1370);
+        let result = Response::decode(&body, ChipModel::BM1370);
 
         assert!(matches!(
             result,
             Err(ProtocolError::UnknownChipId([0x12, 0x34]))
         ));
+    }
+
+    #[test]
+    fn decoder_false_sync_with_invalid_response_type_preserves_following_frame() {
+        // Real S21 Pro nonce frame whose byte 7 is 0x5e (top 3 bits =
+        // 2, an invalid response type). Prefixing [0xaa, 0x55, tweak]
+        // aligns a false 11-byte frame to end on 0x5e while passing
+        // CRC5.
+        let real_frame: [u8; 11] = [
+            0xaa, 0x55, 0x07, 0x35, 0xcd, 0xcf, 0x02, 0x5e, 0x00, 0x2e, 0x96,
+        ];
+        let tweak = (0u8..=255)
+            .find(|&b| {
+                let mut false_body = [0u8; 9];
+                false_body[0] = b;
+                false_body[1..].copy_from_slice(&real_frame[..8]);
+                crc5_is_valid(&false_body)
+            })
+            .expect("some tweak byte satisfies CRC5 over the false window");
+
+        let mut buf = BytesMut::new();
+        buf.put_slice(&[0xaa, 0x55, tweak]);
+        buf.put_slice(&real_frame);
+
+        let mut codec = FrameCodec::new(ChipModel::BM1370);
+        let response = codec.decode(&mut buf).unwrap();
+
+        assert!(
+            matches!(
+                response,
+                Some(Response::Nonce(NonceResponse {
+                    nonce: 0xcfcd3507,
+                    ..
+                }))
+            ),
+            "false sync hitting InvalidResponseType must advance by 1, not consume the real frame"
+        );
+        assert!(buf.is_empty(), "all bytes should be consumed");
     }
 
     #[test]
@@ -473,12 +548,8 @@ mod tests {
             0xaa, 0x55, 0x13, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
         ]); // Valid frame
 
-        // First calls should skip garbage
-        assert!(codec.decode(&mut buf).unwrap().is_none());
-        assert!(codec.decode(&mut buf).unwrap().is_none());
-        assert!(codec.decode(&mut buf).unwrap().is_none());
-
-        // Should find valid frame
+        // One call skips the garbage and returns the frame behind
+        // it; returning None would make the reader wait for bytes
         let result = codec.decode(&mut buf).unwrap();
         assert!(result.is_some(), "Should find valid frame after garbage");
         assert_eq!(buf.len(), 0, "All data should be consumed");
@@ -495,33 +566,11 @@ mod tests {
             0xaa, 0x55, 0x13, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
         ]); // Valid frame
 
-        // Total buffer: [AA, 00, AA, 55, 13, 70, 00, 00, 00, 00, 00, 00, 10] = 13 bytes
-        assert_eq!(buf.len(), 13, "Initial buffer should have 13 bytes");
-
-        // First decode: sees AA at pos 0, but 00 at pos 1, so should skip 1 byte
-        let first = codec.decode(&mut buf).unwrap();
-        assert!(first.is_none(), "First decode should return None");
-        assert_eq!(buf.len(), 12, "Should have consumed 1 byte");
-
-        // Buffer now: [00, AA, 55, 13, 70, 00, 00, 00, 00, 00, 00, 10] = 12 bytes
-        // Second decode: sees 00 at pos 0, should skip 1 byte
-        let second = codec.decode(&mut buf).unwrap();
-        assert!(second.is_none(), "Second decode should return None");
-        assert_eq!(buf.len(), 11, "Should have consumed another byte");
-
-        // Buffer now: [AA, 55, 13, 70, 00, 00, 00, 00, 00, 00, 10] = 11 bytes = valid frame
-        // Third decode should succeed
-        let result = codec.decode(&mut buf);
-        match result {
-            Ok(Some(Response::ReadRegister(_))) => {} // Success
-            Ok(Some(other)) => panic!("Expected ReadRegister, got {:?}", other),
-            Ok(None) => panic!(
-                "Expected Some, got None. Buffer len: {}, contents: {:02x?}",
-                buf.len(),
-                &buf[..]
-            ),
-            Err(e) => panic!("Decode error: {}", e),
-        }
+        // One call skips the false start and the byte after it
+        // and returns the frame
+        let result = codec.decode(&mut buf).unwrap();
+        assert!(matches!(result, Some(Response::ReadRegister(_))));
+        assert_eq!(buf.len(), 0, "All data should be consumed");
     }
 
     #[test]
@@ -595,17 +644,27 @@ mod tests {
             0xaa, 0x55, 0x18, 0x00, 0xa6, 0x40, 0x02, 0x99, 0x22, 0xf9, 0x91,
         ]);
 
-        // Decoder should skip the incomplete/corrupted data and find the valid frame
-        let mut found_valid = false;
-        for _ in 0..20 {
-            // Try up to 20 times
-            if let Some(response) = codec.decode(&mut buf).unwrap() {
-                assert!(matches!(response, Response::Nonce(_)));
-                found_valid = true;
-                break;
-            }
-        }
-        assert!(found_valid, "Should eventually find the valid frame");
+        // One call skips the bad-CRC data and returns the valid frame
+        let response = codec.decode(&mut buf).unwrap();
+        assert!(matches!(response, Some(Response::Nonce(_))));
+        assert!(buf.is_empty(), "all bytes should be consumed");
+    }
+
+    #[test]
+    fn decoder_resyncs_in_one_call_after_corrupted_crc_frame() {
+        let mut codec = FrameCodec::new(ChipModel::BM1370);
+
+        let mut buf = BytesMut::new();
+        // Complete 11-byte frame with corrupted CRC
+        buf.put_slice(&[
+            0xaa, 0x55, 0x13, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+        ]);
+        // Followed by a valid frame
+        buf.put_slice(&CHIP_ID_FRAME);
+
+        let response = codec.decode(&mut buf).unwrap();
+        assert!(matches!(response, Some(Response::ReadRegister(_))));
+        assert!(buf.is_empty(), "all bytes should be consumed");
     }
 
     #[test]
@@ -621,21 +680,9 @@ mod tests {
             0xaa, 0x55, 0x50, 0x03, 0x41, 0xd6, 0x00, 0x81, 0x18, 0x01, 0x9b,
         ]);
 
-        // Total: 5 + 11 = 16 bytes
-        // Should skip the partial frame bytes one by one until finding the valid frame
-        for i in 0..5 {
-            let result = codec.decode(&mut buf).unwrap();
-            assert!(result.is_none(), "Decode {} should return None", i + 1);
-            assert_eq!(
-                buf.len(),
-                16 - i - 1,
-                "Should have consumed {} bytes",
-                i + 1
-            );
-        }
-
-        // Now we should have the valid frame
+        // One call skips the partial frame and returns the whole one
         let result = codec.decode(&mut buf).unwrap();
+        assert_eq!(buf.len(), 0, "All data should be consumed");
         assert!(
             result.is_some(),
             "Should find valid frame after partial data"
