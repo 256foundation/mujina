@@ -122,6 +122,15 @@ about protocols.
 Each board composes the above for its specific hardware and owns the
 lifecycle of what it builds.
 
+A board's **monitor** reads the board's sensors at 2 s intervals and
+publishes the readings in the systree. When a sensor reads at or above
+its fault temperature, or the chip temperature fails to read while the
+chips run, the monitor raises the board's fault and tells the hash
+thread to stop. For most sensors, the monitor waits for three failing
+passes in a row before faulting. The thread owns the chips' power and
+turns it off. The monitor runs on, so the readings stay current, and
+it tells the thread to run again when a client clears the fault.
+
 ## Mining core
 
 ```
@@ -186,22 +195,27 @@ API. Talking to the daemon from outside goes through this API;
 A URL below `/api/v0` is a path into the systree, so one mechanism
 serves a single attribute, a whole board, or the entire miner. A read
 returns the subtree at the path. A read of a path with a `*` returns a
-flat document instead, with the value of each attribute the path
-matches keyed by its full path. A write sets a setting, and the
-component that attached the setting acts on the new value. A Bitaxe
-applies a new fan duty this way. A client's bounds on a core voltage
-become one more request to that board's regulator, beside the hash
-thread's. See [REST API](api.md) for the paths and the configuration
-layers behind a setting.
+JSON object keyed by each matched full path, mapping each path to its
+matched leaf value or nested branch subtree. A write sets a setting,
+and the component that attached the setting acts on the new value. A
+Bitaxe applies a new fan duty this way, and the scheduler applies the
+miner's share of full power. A client's core voltage bounds register
+as another consumer request on that board's regulator alongside the
+hash thread's request. A write of null to a `fault` clears a fault
+that a board or a thread raised, and is not saved. See
+[REST API](api.md) for how to list the paths, and for the
+configuration layers behind a setting.
 
 Two documents are not in the tree yet. The scheduler publishes the
 miner's totals and its job sources on a telemetry channel, which the
 API serves at `/miner` and `/sources`. Pause and resume reach the
 scheduler through a command channel.
 
-The API publishes an OpenAPI schema and serves a Swagger UI for
-`/miner`, `/sources`, `/health`, and the generic systree routes. The
-`/api/v0` prefix signals that the contract isn't stable yet.
+The API publishes an OpenAPI schema and serves a Swagger UI covering
+`/miner`, `/sources`, `/health`, and the generic systree routes (`/`
+and `/{path}`). Individual systree attributes are typed in Rust rather
+than in fixed document structs, so they have no schema entries. The
+`/api/v0` prefix signals that the contract is unstable.
 
 A WebSocket channel for streaming telemetry is on deck, so UIs can
 reflect live changes without polling.
@@ -224,7 +238,8 @@ differently.
 **EmberOne00**, a multi-chip chain:
 - ASICs: 12 BM1362 (BM13xx family)
 - HashThreads exposed: 1 (one thread drives the chain)
-- Peripherals: TMP1075 / TMP451 temperature sensors, RGB status LED
+- Peripherals: TPS546 power regulator, TMP1075 / TMP451 temperature
+    sensors, RGB status LED
 - Management channel: RHAP over USB serial
 
 **CPU backend**, a virtual board:

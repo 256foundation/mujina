@@ -77,10 +77,268 @@ formatting and unit conversion.
 | `rpm`        | revolutions per minute |
 | `_per_s`     | events per second      |
 | `_percent`   | percent                |
+| `_fraction`  | share of a whole, 0--1 |
 
 An attribute's name ends in its unit, and its Rust type supplies
 the suffix, so all attributes of one type take the same suffix.
 Hashrate is `hashes_per_s`.
+
+### Numbers
+
+Numeric settings accept bare JSON numbers, not quoted strings.
+Integers and decimals are both accepted, so `1` and `1.0`, or
+`60` and `60.5`, are all valid.
+
+### Chips
+
+A thread driving a chain of BM13xx chips exposes a `chips` subtree
+with one node per chip, keyed by chain index. Each chip node
+reports:
+
+- `address`: the chip's assigned serial address
+- `nonces`: total nonces reported since the thread started
+- `hardware_errors`: reported nonces whose hash missed the chip's
+    ticket mask
+- `core_register_reports`: unsolicited core register responses sent
+    by the chip, including during bring-up
+- `estimated_hashes_per_s`: hashrate estimated from the chip's
+    nonces over the last five minutes
+
+A BM1362 encodes its address into each nonce, so the daemon
+attributes each nonce to its chip. A BM1370 does not, so its nonces
+are attributed only on a single-chip chain.
+
+### Power
+
+`target_power_fraction` at the root of the tree is the share of
+full power a client asks of the whole miner, 0.0--1.0, where 0.0 is
+off and 1.0, the default, is full. The scheduler gives each thread
+that share. A BM13xx thread has a `target_power_fraction` of its
+own, unset by default. A value written there takes the place of the
+miner's share for that thread, and writing `null` or deleting it
+returns the thread to the miner's share. A CPU thread has
+`target_duty_percent` in its place (see [CPU mining](cpu-mining.md)).
+
+Each thread type defines how it scales its power. A BM13xx thread
+models its power as core voltage squared times clock, picks the
+clock whose modeled power is that share of full, and ramps the
+chain to that operating point. An operating point is a clock and
+the voltage the chips need at it, and each step of a ramp is a
+transition. The voltage in the model is the one its voltage curve
+gives, or the one the regulator gives when that is higher (see
+[Voltage](#voltage)). At 0.0 the thread keeps the chain in reset
+with the rail off, and keeps its work for when the share comes
+back. A CPU thread scales its default duty.
+
+Each thread reports the rate at which it hashes in `hashes_per_s`.
+The rate is one the thread knows, and never an estimate from the
+shares it found. A BM13xx thread computes it from its clock and
+its chain, so it moves as soon as the operating point does. A CPU
+thread counts each hash, so its rate is exact and covers the last
+five seconds. A BM13xx thread that ends by itself, as when the
+stream of responses from its chips closes, sets its `status` to
+`absent` and its `hashes_per_s` to 0.
+
+A board may cap its thread's power. Each thread reports
+`power_ceiling_fraction`, the highest share of full power the board
+allows, and `power_fraction`, the share it runs at. That share is
+the requested share or the ceiling, whichever is smaller, and less
+when a voltage limit stops its clock short (see [Voltage](#voltage)).
+A CPU thread reports its duty as a fraction of 100% (0.0--1.0), so
+the default 50% duty reads `0.5`, 100% duty reads `1.0`, and
+`power_ceiling_fraction` reads `1.0`.
+
+An EmberOne keeps its chip diode under
+`chip_temperature_throttle_c`, a setting on the thread defaulting
+to 68 C. On each 2 s pass, the board moves the ceiling by half a
+percent of full power for each degree the chip sits from that
+temperature, down when over and up when under. The ceiling creeps
+rather than jumps, so it settles where the chip stays at the
+throttle temperature instead of hunting with the die. The board
+sends the thread a new ceiling only when the ceiling has moved by
+5% of full power or reached 0.0 or 1.0, so a client sees
+`power_ceiling_fraction` change in steps. A thread reporting a
+ceiling under 1.0 is throttled by heat. The requested share stands
+and is honored again as the chip cools. The throttle temperature is
+one value for the chain, read at the one diode the board measures.
+A client may set it in the range 40--80 C. The board throttles at
+5 C under the chip's fault temperature where that is lower, so that
+it throttles before it stops the chain (see [Faults](#faults)).
+
+```bash
+# Run the whole miner at half power
+curl -X PUT -H 'content-type: application/json' -d '0.5' \
+  http://127.0.0.1:7785/api/v0/target_power_fraction
+
+# Set one thread to 75% regardless of the miner's share
+curl -X PUT -H 'content-type: application/json' -d '0.75' \
+  http://127.0.0.1:7785/api/v0/boards/emberone-00-184d7fe4/threads/0/target_power_fraction
+```
+
+### Voltage
+
+A regulator sets the lowest voltage that suits all who ask it. A
+BM13xx thread asks for what its chips need at their clock, from a
+voltage curve for the chip model, and a client may add a request
+of its own. `voltage_v` under the regulator is the voltage
+measured at its output.
+
+A client asks through two settings on the regulator,
+`target_min_voltage_v` and `target_max_voltage_v`, each unset by
+default:
+
+- The minimum alone is a floor. The regulator gives the thread's
+    need or the floor, whichever is higher.
+- The maximum alone is a cap. The thread's clock stops where its
+    need reaches the cap.
+- The two set equal fix the voltage. Write both in one PATCH. Two
+    PUTs pass through a minimum above the maximum, which the daemon
+    refuses.
+
+A client's request does not override the thread's. A maximum
+below what the thread needs now is refused with 400. The answer
+gives the range asked and the range left, and the low end of the
+range left is what the thread needs:
+
+```
+1.000 V to 1.100 V is not available; the board and the other consumers leave 1.150 V to 1.300 V
+```
+
+A client that wants less voltage lowers the thread first, with
+`target_power_fraction`. A minimum above what the chip model
+allows, and a minimum above the maximum, get the same answer. A
+thread whose chain is off (stopped, failed to start, or at a
+power fraction of zero) asks for no voltage, so a client may then
+write a maximum below what the thread needed while it ran. A
+maximum from a configuration file is in place before the thread
+starts, so it limits the thread from the beginning. When a reload
+of the configuration files leaves the two settings in conflict
+with another consumer, both return to unset, and the daemon logs
+a warning.
+
+Both settings stay inside the board's own limits, which are
+1.0--1.3 V on a Bitaxe Gamma and 3.0--4.0 V on an EmberOne, whose
+rail feeds twelve chips in series.
+
+When a maximum stops a thread short of its target clock, the thread
+runs at the clock it reached and reports that clock in
+`hashes_per_s` and `power_fraction`. It resumes ramping when the
+client raises or deletes the maximum. A transition that fails, as
+at a failed write to the chips, also leaves the thread at the clock
+it reached, reporting that clock. The next event from the regulator
+or change of the power fraction makes the thread try again. Under a
+minimum above its curve, a thread runs a slower clock, so that it
+draws the share of full power it was asked for.
+
+`chip_voltage_offset_v` on the thread shifts the curve itself. It
+is in volts for each chip, 0.0 by default, added at any clock,
+and a negative value lowers the voltage. On an EmberOne an offset
+of -0.01 lowers the rail by 0.12 V. The thread ramps to the new
+voltage, about ten seconds for 0.2 V on a Bitaxe. The power
+model follows the shifted curve, so full power is still the
+default clock, and below full power an offset also moves the clock
+a little. The board's limits still apply. The voltage does not go
+below the board's minimum, and the thread does not reach a clock
+whose voltage would pass the maximum.
+
+```bash
+# Never let a Bitaxe's core rail pass 1.2 V
+curl -X PUT -H 'content-type: application/json' -d '1.2' \
+  http://127.0.0.1:7785/api/v0/boards/bitaxe-gamma-e2f56f9b/regulators/core/target_max_voltage_v
+
+# Fix it at 1.15 V
+curl -X PATCH -H 'content-type: application/json' \
+  -d '{"target_min_voltage_v": 1.15, "target_max_voltage_v": 1.15}' \
+  http://127.0.0.1:7785/api/v0/boards/bitaxe-gamma-e2f56f9b/regulators/core
+
+# Try 20 mV less at any clock
+curl -X PUT -H 'content-type: application/json' -d '-0.02' \
+  http://127.0.0.1:7785/api/v0/boards/bitaxe-gamma-e2f56f9b/threads/0/chip_voltage_offset_v
+```
+
+### Faults
+
+A board and a BM13xx thread each have a `fault` and a `status`.
+While all is well, `fault` is null and `status` reads `present`.
+When the board or the thread fails, its `fault` gives the reason
+and its `status` reads `faulted`. The two change together.
+
+| Where  | `fault`               | Reason                                 |
+|--------|-----------------------|----------------------------------------|
+| Board  | `over_temperature`    | A sensor reached its fault temperature |
+| Board  | `temperature_unknown` | The chip's temperature did not read    |
+| Thread | `start_failed`        | The chips did not start                |
+
+A board's monitor reads its sensors in 2 s passes. A board faults
+at once or after 3 bad passes in a row:
+
+- A Bitaxe faults after 3 passes with its chip at or above the
+    chip's fault temperature, or with the chip's temperature not
+    read. It counts no pass while the chip is in reset or recently
+    left reset.
+- An EmberOne faults at once when its chip's temperature, a mean
+    of the last 8 readings, is at or above the chip's fault
+    temperature. It faults after 3 passes with a board sensor at or
+    above its fault temperature. Both apply with the core rail on or
+    off, so a board can fault with its chain off. It counts a chip
+    temperature that does not read only while the rail is on.
+
+A board that finds a second reason while its fault is set keeps
+the first reason in `fault`.
+
+A fault stays until a client clears it, and the chain does not
+start again before that. A client clears a fault with a write of
+null to it:
+
+```bash
+curl -X PUT -H 'content-type: application/json' -d 'null' \
+  http://127.0.0.1:7785/api/v0/boards/bitaxe-gamma-e2f56f9b/fault
+```
+
+The daemon does not save that write, so a restart does not repeat
+it. A `fault` takes no value but null, and a rule with a `*` cannot
+clear one.
+
+A board that faults stops its chain. Its thread turns the chips and
+the core rail off, reports a `hashes_per_s` of zero, and keeps its
+work. If the write that powers down the chain fails, the thread
+retries every second until it succeeds. The thread did not fail, so
+its own `status` stays `present`. The board goes on reading its
+sensors, so its temperatures stay current while it cools. A Bitaxe
+cannot read its chip's temperature while the chip is off, so that
+one value reads null there. A Bitaxe also runs its fan at full
+speed from the stop until a client writes the fan's duty or clears
+the fault.
+
+While its fault is set, a board refuses a clear, with 400, if a
+sensor it can read is at or above its fault temperature. A clear
+of a fault that is not set passes. The check uses the fault
+temperatures from before the request, so a PATCH that clears a
+fault and changes a fault temperature is checked against the old
+temperature. After a clear the thread starts the chain again if
+it has work. A board that is still too hot stops again.
+
+The fault temperatures are settings. `chip_temperature_fault_c` on
+the thread is the chip's, 85 C on an EmberOne and 80 C on a Bitaxe.
+`pcb_temperature_fault_c` on an EmberOne is for its two board
+sensors, 70 C. A client may lower a fault temperature down to 0 C
+and may not raise it above the built-in default. A chip's fault
+temperature may be lowered alone, past the throttle temperature.
+The EmberOne then throttles 5 C under it.
+
+```bash
+# Stop an EmberOne's chain at 60 C, and throttle it from 55 C
+curl -X PUT -H 'content-type: application/json' -d '60' \
+  http://127.0.0.1:7785/api/v0/boards/emberone-00-184d7fe4/threads/0/chip_temperature_fault_c
+```
+
+A thread faults with `start_failed` when its chips do not come up:
+they do not answer, their count is wrong, or a register does not
+read back as written. The thread turns the chips and the rail off
+and waits for a clear. A regulator that is not ready does not raise
+a fault. For example, an EmberOne on USB with its 12 V supply off
+waits for the regulator, and its thread starts once the 12 V supply
+comes on.
 
 ### Naming
 

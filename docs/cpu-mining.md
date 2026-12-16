@@ -41,9 +41,10 @@ tripping CPU usage limits on cloud instances.
 
 Adjust with `MUJINA_CPUMINER_DUTY`:
 
-- `100` --- Full speed, no throttling
-- `50` --- Hash half the time, sleep half (default)
-- `10` --- Light load, mostly idle
+- `100`: Full speed, no throttling
+- `50`: Hash half the time, sleep half (default)
+- `10`: Light load, mostly idle
+- `0`: Paused, no hashing
 
 The duty cycle is a setting in the systree, one per thread, so a
 client can also change it while the miner runs:
@@ -136,7 +137,7 @@ For deploying to cloud infrastructure or container orchestration platforms, see
 | Variable                      | Description                                             |
 |-------------------------------|---------------------------------------------------------|
 | `MUJINA_CPUMINER_THREADS`     | Number of mining threads; presence enables CPU mining   |
-| `MUJINA_CPUMINER_DUTY`        | Duty cycle percentage, 1-100 (default: 50)              |
+| `MUJINA_CPUMINER_DUTY`        | Duty cycle percentage, 0--100 (default: 50)             |
 | `MUJINA_CPUMINER_START_NONCE` | Starting nonce per task, decimal or 0x hex (default: 0) |
 | `MUJINA_USB_DISABLE`          | Set to `1` to skip USB device discovery                 |
 | `MUJINA_POOL_FORCED_RATE`     | Target share rate in shares/min                         |
