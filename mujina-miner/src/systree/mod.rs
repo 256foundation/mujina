@@ -27,6 +27,9 @@
 //! would take after a change (see [`Cursor::check_pair`]). The
 //! daemon raises a [`Fault`] when a member fails, and a client
 //! clears it with a write of null, which the daemon does not save.
+//!
+//! See `README.md` in this directory for the systree user mental
+//! model and Rust contributor guide.
 
 mod attribute;
 mod cursor;

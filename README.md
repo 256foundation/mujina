@@ -120,9 +120,10 @@ so they work without `just` installed.
 
 ## Running
 
-Mujina is currently configured through environment variables.
-Persistent configuration via the REST API and CLI will follow as those
-interfaces mature.
+Mujina takes its configuration from environment variables,
+configuration files, and writes through the REST API. With a
+configuration directory, the daemon saves a client's writes across
+restarts. See [REST API](docs/api.md) for the layers and their order.
 
 ### Connecting to a job source
 
