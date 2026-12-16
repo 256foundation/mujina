@@ -612,7 +612,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_write_whose_board_leaves_answers_with_no_content() {
+    async fn a_write_keeps_a_board_that_leaves_during_the_transaction() {
         let put = build_test_router(MinerTelemetry::default());
         claim_a_board_that_leaves_during_a_write(&put.systree);
         let patch = build_test_router(MinerTelemetry::default());
@@ -633,8 +633,13 @@ mod tests {
         )
         .await;
 
-        assert_eq!(put, (204.try_into().unwrap(), String::new()));
-        assert_eq!(patch, (204.try_into().unwrap(), String::new()));
+        assert_eq!(put.0, 200);
+        assert_eq!(put.1, "1.2");
+        assert_eq!(patch.0, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&patch.1).unwrap(),
+            json!({"core": {"target_voltage_v": 1.2}})
+        );
     }
 
     #[tokio::test]

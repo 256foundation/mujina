@@ -173,13 +173,16 @@ pub async fn forget(
     let path = parse(&pointer)?;
     let selector = Selector::from(&path);
 
-    if state.configuration.forget(&state.systree, &selector) {
-        Ok(answer(in_effect(&state, &path, &selector)))
-    } else {
-        Err((
+    match state.configuration.forget(&state.systree, &selector) {
+        Ok(true) => Ok(answer(in_effect(&state, &path, &selector))),
+        Ok(false) => Err((
             StatusCode::NOT_FOUND,
             format!("nothing was saved at or under {path}"),
-        ))
+        )),
+        Err(refusals) => {
+            let reasons: Vec<_> = refusals.iter().map(ToString::to_string).collect();
+            Err((StatusCode::BAD_REQUEST, reasons.join("\n")))
+        }
     }
 }
 

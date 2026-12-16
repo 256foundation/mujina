@@ -55,13 +55,12 @@ fn nest(entries: &[Entry]) -> Value {
     let mut document = Map::new();
 
     for entry in entries {
-        let selector = entry.selector().to_string();
-        let Ok(path) = selector.parse::<Path>() else {
-            continue;
-        };
-
-        if !place(&mut document, path.segments(), entry.value()) {
-            warn!(%selector, "leaving out an entry whose path crosses another entry");
+        let segments: Vec<&str> = entry.selector().segments().collect();
+        if !place(&mut document, &segments, entry.value()) {
+            warn!(
+                selector = %entry.selector(),
+                "leaving out an entry whose path crosses another entry"
+            );
         }
     }
 
@@ -73,8 +72,8 @@ fn nest(entries: &[Entry]) -> Value {
 ///
 /// Returns false when a value occupies a name where a branch is
 /// needed, or a branch occupies the name the value would take.
-fn place(members: &mut Map<String, Value>, names: &[String], value: &Value) -> bool {
-    let Some((name, rest)) = names.split_first() else {
+fn place(members: &mut Map<String, Value>, names: &[&str], value: &Value) -> bool {
+    let Some((&name, rest)) = names.split_first() else {
         return false;
     };
 
@@ -82,12 +81,12 @@ fn place(members: &mut Map<String, Value>, names: &[String], value: &Value) -> b
         if matches!(members.get(name), Some(Value::Object(_))) {
             return false;
         }
-        members.insert(name.clone(), value.clone());
+        members.insert(name.to_string(), value.clone());
         return true;
     }
 
     let branch = members
-        .entry(name.as_str())
+        .entry(name)
         .or_insert_with(|| Value::Object(Map::new()));
     match branch {
         Value::Object(branch) => place(branch, rest, value),
