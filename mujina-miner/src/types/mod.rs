@@ -5,11 +5,13 @@
 //! mining-specific types.
 
 mod bitcoin_impls;
+mod current;
 mod debounced_alarm;
 mod difficulty;
 mod frequency;
 mod hash_rate;
 mod hashrate_estimator;
+mod power;
 mod ratio;
 mod share_rate;
 mod temperature;
@@ -20,11 +22,13 @@ use std::time::Duration;
 // Re-export frequently used bitcoin types for convenience
 pub use bitcoin::block::Header as BlockHeader;
 pub use bitcoin::{Amount, BlockHash, Network, Target, Transaction, TxOut, Work};
+pub use current::Current;
 pub use debounced_alarm::{AlarmStatus, DebouncedAlarm};
 pub use difficulty::Difficulty;
 pub use frequency::Frequency;
 pub use hash_rate::HashRate;
 pub use hashrate_estimator::HashrateEstimator;
+pub use power::Power;
 pub use ratio::Ratio;
 pub use share_rate::ShareRate;
 pub use temperature::Temperature;
