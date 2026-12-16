@@ -47,13 +47,22 @@
 //! set point in one command, and a consumer that needs small steps
 //! asks in small steps.
 //!
-//! # Readings
+//! # In the tree
 //!
-//! [`RegulatorAttributes`] are the measurements a regulator reports
-//! in the tree. A [`Driver`] has no reads, so the board's monitor
-//! takes the measurements from the chip itself and publishes them.
+//! [`RegulatorAttributes`] are a regulator's place in the tree. Its
+//! reports are measurements. A [`Driver`] has no reads, so the
+//! board's monitor takes them from the chip itself and publishes
+//! them.
+//!
+//! Its two settings, `target_min_voltage_v` and
+//! `target_max_voltage_v`, are a client's request for voltage. A
+//! [`ClientRequest`] follows them as one more consumer, so a client
+//! bounds the voltage and does not override what a hash thread
+//! needs. Writing a setting refuses any value that the regulator
+//! would refuse as a request.
 
 mod attributes;
+mod client;
 mod constraints;
 mod consumer;
 mod core;
@@ -62,9 +71,12 @@ mod error;
 mod event;
 
 #[cfg(test)]
+pub(crate) mod fake;
+#[cfg(test)]
 mod tests;
 
 pub use self::attributes::{RegulatorAttributes, RegulatorReadings};
+pub use self::client::ClientRequest;
 pub use self::constraints::{Constraints, RampRate};
 pub use self::consumer::{Consumer, ConsumerId};
 pub use self::core::Regulator;

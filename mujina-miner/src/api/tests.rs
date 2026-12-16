@@ -6,13 +6,17 @@ use http::Request;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tower::ServiceExt;
 
 use super::commands::SchedulerCommand;
 use super::server::build_router;
 use crate::api_client::types::{MinerTelemetry, SourceTelemetry};
 use crate::config::{Configuration, Location};
+use crate::regulator::fake::FakeChip;
+use crate::regulator::{Constraints, Consumer, RampRate, Regulator, RegulatorAttributes};
 use crate::systree::{Claim, Cursor, Fault, MemberStatus, Origin, Setting, Tree, within};
+use crate::types::Voltage;
 
 /// Test fixtures returned by the router builder.
 struct TestFixtures {
@@ -456,6 +460,67 @@ async fn a_partial_document_with_a_pair_out_of_order_writes_nothing() {
         "{msg}"
     );
     assert_eq!((minimum.get(), maximum.get()), (None, None));
+}
+
+/// A board's core regulator over a fake chip, in the router's
+/// tree, with the client's bounds followed.
+struct CoreRail {
+    /// The consumer that stands for the board's hash thread.
+    thread: Consumer,
+    _follower: DropGuard,
+}
+
+/// The URL of the core regulator that [`attach_a_core_rail`]
+/// attaches.
+const CORE_RAIL: &str = "/api/v0/boards/cpu-miner-0/regulators/core";
+
+fn mv(mv: i32) -> Voltage {
+    Voltage::from_mv(mv)
+}
+
+/// Attaches a core regulator supporting 1.0--1.3 V with a hash
+/// thread that requires 1.1 V.
+async fn attach_a_core_rail(systree: &Cursor) -> CoreRail {
+    let constraints = Constraints {
+        voltage: mv(1000)..=mv(1300),
+        ramp_rate: RampRate::INSTANT,
+        turn_on_time: Duration::ZERO,
+    };
+    let regulator = Regulator::new(Box::new(FakeChip::default()), constraints);
+    let mut thread = regulator.consumer("thread");
+    thread.set_voltage(mv(1100)..=mv(1300)).await.unwrap();
+
+    let core = systree
+        .child("boards")
+        .child("cpu-miner-0")
+        .child("regulators")
+        .child("core");
+    let (_attrs, client_request) = RegulatorAttributes::attach(&core, &regulator);
+    let cancel = CancellationToken::new();
+    tokio::spawn(client_request.follow(cancel.clone()));
+
+    CoreRail {
+        thread,
+        _follower: cancel.drop_guard(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_voltage_bound_the_regulator_refuses_is_a_400_that_gives_the_voltage() {
+    let fixtures = build_test_router(MinerTelemetry::default());
+    let mut rail = attach_a_core_rail(&fixtures.systree).await;
+    rail.thread.set_voltage(mv(1200)..=mv(1300)).await.unwrap();
+
+    let (status, body) = send(
+        fixtures.router.clone(),
+        "PUT",
+        &format!("{CORE_RAIL}/target_max_voltage_v"),
+        Some(json!(1.1)),
+    )
+    .await;
+
+    assert_eq!(status, 400);
+    assert!(error_message(&body).contains("1.200 V"), "{body}");
 }
 
 #[tokio::test]
