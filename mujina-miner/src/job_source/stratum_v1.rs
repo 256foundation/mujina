@@ -792,7 +792,6 @@ mod tests {
             username: "testworker".to_string(),
             password: "x".to_string(),
             user_agent: "test".to_string(),
-            ..Default::default()
         };
 
         let mut source = StratumV1Source::new(
@@ -1668,7 +1667,6 @@ mod tests {
             username: "testworker".to_string(),
             password: "x".to_string(),
             user_agent: "test".to_string(),
-            ..Default::default()
         };
 
         let source = StratumV1Source::new(
