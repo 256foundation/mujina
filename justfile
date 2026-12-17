@@ -9,7 +9,7 @@ fmt *args:
 
 [group('dev')]
 lint:
-    cargo clippy --release --locked -- -D warnings
+    cargo clippy --release --locked --all-targets -- -D warnings
 
 [group('dev')]
 test:
