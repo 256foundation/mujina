@@ -18,9 +18,10 @@ cargo fmt
 
 ### Linting [S.lint](#S.lint)
 
-We use `clippy` to catch common mistakes. Fix all warnings:
+We use `clippy` to catch common mistakes, in test code as well. Fix
+all warnings:
 ```bash
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 ```
 
 ### Naming Conventions [S.name](#S.name)
