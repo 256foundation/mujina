@@ -576,7 +576,6 @@ mod tests {
             manufacturer: manufacturer.map(|s| s.to_string()),
             product: product.map(|s| s.to_string()),
             device_path: DevicePath::new("/sys/devices/test"),
-            ..Default::default()
         }
     }
 
