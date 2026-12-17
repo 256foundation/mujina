@@ -45,10 +45,9 @@ impl Client {
 
     /// GET a v0 API endpoint and deserialize the JSON response.
     pub async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let url = format!("{}/api/v0/{}", self.base_url, path);
         let response = self
             .http
-            .get(&url)
+            .get(self.url(path))
             .send()
             .await
             .context("failed to connect to miner API")?;
@@ -64,10 +63,9 @@ impl Client {
 
     /// GET a v0 API endpoint and return the raw response body.
     pub async fn get_raw(&self, path: &str) -> Result<String> {
-        let url = format!("{}/api/v0/{}", self.base_url, path);
         let response = self
             .http
-            .get(&url)
+            .get(self.url(path))
             .send()
             .await
             .context("failed to connect to miner API")?;
@@ -76,6 +74,11 @@ impl Client {
             anyhow::bail!("API request failed: {}", status);
         }
         response.text().await.context("failed to read API response")
+    }
+
+    /// Build the URL of a v0 API endpoint.
+    fn url(&self, path: &str) -> String {
+        format!("{}/api/v0/{}", self.base_url, path)
     }
 }
 
