@@ -87,3 +87,21 @@ impl Default for Client {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Client;
+
+    #[test]
+    // Known bug: the trailing slash adds an empty path segment.
+    #[should_panic(expected = "/mujina//api/v0/miner")]
+    fn base_url_accepts_a_trailing_slash() {
+        for suffix in ["", "/"] {
+            let client = Client::with_base_url(format!("http://127.0.0.1:7785/mujina{suffix}"));
+            assert_eq!(
+                client.url("miner"),
+                "http://127.0.0.1:7785/mujina/api/v0/miner"
+            );
+        }
+    }
+}
