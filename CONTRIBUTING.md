@@ -152,8 +152,8 @@ Run all checks before committing:
 just checks
 ```
 
-This runs `cargo fmt --check`, `cargo clippy`, and `cargo test`
-using your local Rust toolchain.
+This runs `cargo fmt --check`, the Python script tests, `cargo deny`,
+`cargo clippy`, and `cargo test` using your local toolchain.
 
 Pull requests are gated on CI that runs inside a Podman container
 with a pinned Rust toolchain, and it checks every commit on the

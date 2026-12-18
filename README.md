@@ -112,11 +112,11 @@ shorter aliases that avoid retyping the `--bin` flag:
 ```bash
 just run        # same as cargo run --bin mujina-minerd
 just test       # same as cargo test
-just checks     # fmt, lint, and test in one step
 ```
 
-Examples in the rest of this README use plain cargo so they work
-without `just` installed.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development prerequisites
+and `just checks`. Examples in the rest of this README use plain cargo
+so they work without `just` installed.
 
 ## Running
 
