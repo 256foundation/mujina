@@ -8,6 +8,11 @@ checked, so a pull request fails exactly when it adds a too-young
 version. Without it, every crates.io version in the lock is checked.
 
 The cooldown is registry.global-min-publish-age in .cargo/config.toml.
+Cargo enforces that setting only while resolving dependencies and does
+not audit an existing Cargo.lock. This script checks the lock directly
+so pull requests cannot introduce young versions from an older Cargo or
+a bypassed lock.
+
 Publish times come from cargo's local index cache, which cargo fills
 whenever it resolves the lock, so the check needs no network and
 never uses it. A version missing from the cache fails the check;
