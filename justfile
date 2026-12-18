@@ -27,7 +27,7 @@ audit: (_require "cargo-deny")
 
 # Run the unit tests of the Python scripts
 [group('dev')]
-test-scripts:
+test-scripts: _require-python
     python3 -B -m unittest discover -s scripts -p '*_test.py'
 
 # Run all checks (before commit, push, merge, release)
@@ -58,13 +58,13 @@ update-deps: _require-cargo-cooldown
 
 # Update one crate to its newest allowed version; nothing else moves
 [group('deps')]
-update-dep crate: _require-cargo-cooldown
+update-dep crate: _require-cargo-cooldown _require-python
     scripts/lock-edit drop {{crate}}
     cargo update --workspace
 
 # Move one crate to an exact version, even inside the cooldown
 [group('deps')]
-force-dep crate version: _require-cargo-cooldown
+force-dep crate version: _require-cargo-cooldown _require-python
     scripts/lock-edit set {{crate}} {{version}}
     CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update --workspace
 
@@ -79,7 +79,7 @@ resolve-deps: _require-cargo-cooldown
 #
 # Fail if Cargo.lock gained a crates.io version younger than the cooldown
 [group('deps')]
-check-dep-cooldown base='origin/main':
+check-dep-cooldown base='origin/main': _require-python
     cargo fetch --locked
     scripts/check-dep-cooldown {{base}}
 
@@ -87,6 +87,14 @@ check-dep-cooldown base='origin/main':
 _require tool:
     @command -v {{tool}} >/dev/null || { \
         echo "error: {{tool}} is not installed; run 'just setup-tools'" >&2; \
+        exit 1; }
+
+# Keep in sync with build.Containerfile and CONTRIBUTING.md.
+[private]
+_require-python:
+    @ver=$(python3 --version 2>/dev/null) && \
+        python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null || { \
+        echo "error: scripts require Python 3.11 or later (found ${ver:-none})" >&2; \
         exit 1; }
 
 # Older cargo ignores the cooldown in .cargo/config.toml (silently
