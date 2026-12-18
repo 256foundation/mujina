@@ -137,6 +137,25 @@ cargo run --bin mujina-minerd
 `MUJINA_POOL_USER` defaults to `mujina-testing` and `MUJINA_POOL_PASS`
 defaults to `x`, so only `MUJINA_POOL_URL` is strictly required.
 
+Or point Mujina at a Stratum Local node or router (TCP default port `3332`,
+or Unix domain socket via `stratum-local+unix:///path/to/socket`):
+
+```bash
+MUJINA_POOL_URL="stratum-local://127.0.0.1:3332" \
+MUJINA_POOL_USER="worker1" \
+MUJINA_PAYOUT="bc1q..." \
+cargo run --bin mujina-minerd
+```
+
+For Stratum Local, `MUJINA_POOL_USER` sets the worker identity separately
+from payouts. `MUJINA_PAYOUT` accepts a single Bitcoin address or
+comma-separated split rules (`<address>[:<N>%|<N>bps|<N>ppm]`, where an
+unsuffixed final address takes the remainder, e.g.
+`bc1qdev...:1%,bc1qme...`), or may be omitted when connecting to a
+server-managed template (`unallocatedSats == 0`). `MUJINA_GRAFFITI` sets
+optional Open Mode coinbase graffiti (defaults to `/mujina/`; set to `""`
+to omit).
+
 ### Testing without a pool
 
 Omit `MUJINA_POOL_URL` to use a dummy job source that generates
