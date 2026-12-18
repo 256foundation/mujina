@@ -32,7 +32,7 @@ test-scripts: _require-python
 
 # Run all checks (before commit, push, merge, release)
 [group('dev')]
-@checks: (fmt "--check") lint test-scripts deny test
+@checks: (fmt "--check") test-scripts deny lint test
 
 [group('dev')]
 run:
