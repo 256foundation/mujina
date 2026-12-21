@@ -162,6 +162,10 @@ struct SourceEntry {
 
     /// Debounced alarm for high-difficulty warnings.
     difficulty_alarm: DebouncedAlarm,
+
+    /// Eligible threads left idle because the last job's extranonce space
+    /// was too small to cover all of them.
+    idle_threads: usize,
 }
 
 /// Whether to update alongside existing work or replace it.
@@ -363,6 +367,7 @@ impl Scheduler {
             command_tx: registration.command_tx,
             last_job: None,
             difficulty_alarm: DebouncedAlarm::new(HIGH_DIFFICULTY_DEBOUNCE),
+            idle_threads: 0,
         });
         source_events.insert(source_id, ReceiverStream::new(registration.event_rx));
         debug!(source_id = ?source_id, name = %registration.name, "Source registered");
@@ -478,20 +483,30 @@ impl Scheduler {
             .map(|v| v.min(eligible_count))
             .unwrap_or(eligible_count);
 
-        if usable_count < eligible_count {
+        let idle_count = eligible_count - usable_count;
+        if idle_count > 0 {
             // Assign slices to the fastest threads first so slow threads go idle.
             eligible.sort_by_key(|&(_, rate)| std::cmp::Reverse(rate));
+        }
 
-            let idle_count = eligible_count - usable_count;
-            warn!(
-                source = %source_name,
-                eligible_threads = eligible_count,
-                extranonce_values,
-                assigned_threads = usable_count,
-                idle_threads = idle_count,
-                "Extranonce space smaller than eligible thread count; \
-                 leaving excess threads idle"
-            );
+        if let Some(source) = self.sources.get_mut(source_id) {
+            let prev = std::mem::replace(&mut source.idle_threads, idle_count);
+            if idle_count > 0 && idle_count != prev {
+                warn!(
+                    source = %source_name,
+                    eligible_threads = eligible_count,
+                    extranonce_values,
+                    assigned_threads = usable_count,
+                    idle_threads = idle_count,
+                    "Extranonce space smaller than eligible thread count; \
+                     leaving excess threads idle"
+                );
+            } else if idle_count == 0 && prev > 0 {
+                info!(
+                    source = %source_name,
+                    "Extranonce space now covers all eligible threads"
+                );
+            }
         }
 
         let Some(extranonce_slices) = full_extranonce_range.split(usable_count) else {
@@ -584,6 +599,7 @@ impl Scheduler {
         // Clear cached job so newly-arriving threads don't get stale work
         if let Some(source) = self.sources.get_mut(source_id) {
             source.last_job = None;
+            source.idle_threads = 0;
         }
 
         // Remove tasks for this source (channels close, stale shares fail)
@@ -1476,6 +1492,7 @@ mod tests {
             command_tx,
             last_job: None,
             difficulty_alarm: DebouncedAlarm::new(HIGH_DIFFICULTY_DEBOUNCE),
+            idle_threads: 0,
         });
 
         (scheduler, source_id, share_channels, thread_tasks)
@@ -1651,6 +1668,7 @@ mod tests {
             command_tx,
             last_job: None,
             difficulty_alarm: DebouncedAlarm::new(HIGH_DIFFICULTY_DEBOUNCE),
+            idle_threads: 0,
         });
 
         (scheduler, source_id, share_channels, thread_ids)
@@ -1863,6 +1881,7 @@ mod tests {
             command_tx,
             last_job: None,
             difficulty_alarm: DebouncedAlarm::new(HIGH_DIFFICULTY_DEBOUNCE),
+            idle_threads: 0,
         });
 
         // All three threads start active on a 1-byte full job.
@@ -1900,5 +1919,48 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn extranonce_shortage_tracks_idle_threads() {
+        let (mut scheduler, source_id, mut share_channels, _thread_tasks) =
+            setup_scheduler_with_threads(3);
+
+        assert_eq!(scheduler.sources[source_id].idle_threads, 0);
+
+        // First undersized job records one idle thread.
+        scheduler
+            .assign_job_to_threads(
+                AssignMode::Replace,
+                source_id,
+                make_test_job_with_range("job-1", two_value_extranonce_range()),
+                &mut share_channels,
+            )
+            .await;
+        assert_eq!(scheduler.sources[source_id].idle_threads, 1);
+
+        // Full 1-byte job covers all threads and clears the count.
+        scheduler
+            .assign_job_to_threads(
+                AssignMode::Replace,
+                source_id,
+                make_test_job(1),
+                &mut share_channels,
+            )
+            .await;
+        assert_eq!(scheduler.sources[source_id].idle_threads, 0);
+
+        // Shortage followed by ClearJobs also resets the count.
+        scheduler
+            .assign_job_to_threads(
+                AssignMode::Replace,
+                source_id,
+                make_test_job_with_range("job-2", two_value_extranonce_range()),
+                &mut share_channels,
+            )
+            .await;
+        assert_eq!(scheduler.sources[source_id].idle_threads, 1);
+        scheduler.handle_clear_jobs(source_id, &mut share_channels);
+        assert_eq!(scheduler.sources[source_id].idle_threads, 0);
     }
 }
