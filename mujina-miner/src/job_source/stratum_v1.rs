@@ -1939,7 +1939,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[should_panic] // known bug: source stays connected with out-of-range extranonce2_size
     async fn out_of_range_extranonce2_size_retries() {
         let (source, _event_rx, command_tx, mock_tx, shutdown) = source_with_mock_transports();
 
