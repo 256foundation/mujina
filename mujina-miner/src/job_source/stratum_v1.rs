@@ -129,7 +129,7 @@ enum ConnectOutcome {
     Shutdown,
     /// Connection lost; retry after backoff.
     Disconnected,
-    /// Unrecoverable error (e.g. auth failure); stop retrying.
+    /// Unrecoverable error, such as a client task panic.
     Fatal(anyhow::Error),
 }
 
@@ -602,9 +602,6 @@ impl StratumV1Source {
                 match result {
                     Ok(t) => t,
                     Err(e) => {
-                        if e.is_fatal() {
-                            return ConnectOutcome::Fatal(e.into());
-                        }
                         warn!(error = %e, "Failed to connect");
                         return ConnectOutcome::Disconnected;
                     }
@@ -702,12 +699,8 @@ impl StratumV1Source {
         match client_handle.await {
             Ok(Ok(())) => ConnectOutcome::Shutdown,
             Ok(Err(e)) => {
-                if e.is_fatal() {
-                    ConnectOutcome::Fatal(e.into())
-                } else {
-                    warn!(error = %e, "Disconnected from pool");
-                    ConnectOutcome::Disconnected
-                }
+                warn!(error = %e, "Disconnected from pool");
+                ConnectOutcome::Disconnected
             }
             Err(join_err) if join_err.is_cancelled() => {
                 // The source killed the client; so it was an
@@ -1894,9 +1887,11 @@ mod tests {
         source_handle.await.unwrap().unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn authorization_failure_retries() {
-        let (source, _event_rx, command_tx, mock_tx, _shutdown) = source_with_mock_transports();
+    async fn assert_auth_rejection_retries(
+        result: Option<serde_json::Value>,
+        error: Option<serde_json::Value>,
+    ) {
+        let (source, _event_rx, command_tx, mock_tx, shutdown) = source_with_mock_transports();
 
         let (transport1, mut handle1) = MockTransport::pair();
         let (transport2, mut handle2) = MockTransport::pair();
@@ -1914,24 +1909,33 @@ mod tests {
 
         do_configure_and_subscribe(&mut handle1).await;
 
-        // mining.authorize -- rejected. Not fatal: the source backs off
-        // and tries again instead of exiting.
         let msg = handle1.recv().await;
         handle1.send(JsonRpcMessage::Response {
             id: msg.id().unwrap(),
-            result: Some(json!(false)),
-            error: None,
+            result,
+            error,
         });
 
-        // Advance past the backoff; a second connection must arrive.
-        // The timeout turns "no retry" into a clean test failure
+        // Advance past the backoff so a second connection arrives.
+        // The timeout turns a missing retry into a test failure
         // instead of a hang.
         time::advance(Duration::from_secs(2)).await;
         time::timeout(Duration::from_secs(5), do_handshake(&mut handle2))
             .await
             .expect("source must reconnect after an authorization failure");
 
-        drop(source_handle);
+        shutdown.cancel();
+        source_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn authorization_failure_retries() {
+        assert_auth_rejection_retries(Some(json!(false)), None).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn authorization_error_retries() {
+        assert_auth_rejection_retries(None, Some(json!([24, "Unauthorized worker", null]))).await;
     }
 
     #[tokio::test(start_paused = true)]
