@@ -1939,6 +1939,53 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[should_panic] // known bug: source stays connected with out-of-range extranonce2_size
+    async fn out_of_range_extranonce2_size_retries() {
+        let (source, _event_rx, command_tx, mock_tx, shutdown) = source_with_mock_transports();
+
+        let (transport1, mut handle1) = MockTransport::pair();
+        let (transport2, mut handle2) = MockTransport::pair();
+        mock_tx.send(transport1).await.unwrap();
+        mock_tx.send(transport2).await.unwrap();
+
+        let source_handle = tokio::spawn(source.run());
+
+        command_tx
+            .send(SourceCommand::UpdateHashRate(HashRate::from_gigahashes(
+                500.0,
+            )))
+            .await
+            .unwrap();
+
+        // mining.configure
+        let msg = handle1.recv().await;
+        assert_eq!(msg.method(), Some("mining.configure"));
+        handle1.send(JsonRpcMessage::Response {
+            id: msg.id().unwrap(),
+            result: Some(json!({"version-rolling": false})),
+            error: None,
+        });
+
+        // mining.subscribe -- out-of-range extranonce2_size (0)
+        let msg = handle1.recv().await;
+        assert_eq!(msg.method(), Some("mining.subscribe"));
+        handle1.send(JsonRpcMessage::Response {
+            id: msg.id().unwrap(),
+            result: Some(json!([[], "aabb", 0])),
+            error: None,
+        });
+
+        // Advance past the backoff so a second connection arrives.
+        time::advance(Duration::from_secs(2)).await;
+        time::timeout(Duration::from_secs(5), do_handshake(&mut handle2))
+            .await
+            .expect("source must reconnect after an out-of-range extranonce2_size");
+
+        shutdown.cancel();
+        source_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shutdown_during_backoff() {
         let (source, mut event_rx, command_tx, mock_tx, shutdown) = source_with_mock_transports();
 

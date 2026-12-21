@@ -1409,6 +1409,67 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_subscribe_accepts_valid_extranonce2_size() {
+        use super::super::connection::MockTransport;
+        use crate::job_source::Extranonce;
+        use serde_json::json;
+
+        for size in [1, 4, 8, Extranonce::MAX_WIDTH] {
+            let (mut client, _event_rx) = test_client();
+            let (mut transport, mut handle) = MockTransport::pair();
+
+            tokio::spawn(async move {
+                let msg = handle.recv().await;
+                assert_eq!(msg.method(), Some("mining.subscribe"));
+                handle.send(JsonRpcMessage::Response {
+                    id: msg.id().unwrap(),
+                    result: Some(json!([[], "aabbccdd", size])),
+                    error: None,
+                });
+            });
+
+            client
+                .subscribe(&mut transport, None)
+                .await
+                .unwrap_or_else(|e| panic!("size {size} should be accepted, got {e:?}"));
+            assert_eq!(client.state.as_ref().unwrap().extranonce2_size, size);
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic] // known bug: subscribe accepts out-of-range extranonce2_size
+    async fn test_subscribe_rejects_out_of_range_extranonce2_size() {
+        use super::super::connection::MockTransport;
+        use crate::job_source::Extranonce;
+        use serde_json::json;
+
+        for size in [0u64, Extranonce::MAX_WIDTH as u64 + 1, 264, u64::MAX] {
+            let (mut client, _event_rx) = test_client();
+            let (mut transport, mut handle) = MockTransport::pair();
+
+            tokio::spawn(async move {
+                let msg = handle.recv().await;
+                assert_eq!(msg.method(), Some("mining.subscribe"));
+                handle.send(JsonRpcMessage::Response {
+                    id: msg.id().unwrap(),
+                    result: Some(json!([[], "aabbccdd", size])),
+                    error: None,
+                });
+            });
+
+            let err = client
+                .subscribe(&mut transport, None)
+                .await
+                .expect_err(&format!("size {size} should be rejected"));
+            assert!(
+                matches!(err, StratumError::InvalidMessage(_)),
+                "size {size}: expected InvalidMessage, got {err:?}",
+            );
+            assert!(client.state.is_none());
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_unanswered_submit_disconnects() {
         // A share submission the pool never answers must end the
