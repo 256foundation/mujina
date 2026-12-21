@@ -255,12 +255,16 @@ impl Scheduler {
         self.expected_hashrate()
     }
 
-    /// Threads eligible for work: those that have reported an expected hashrate.
-    fn eligible_thread_ids(&self) -> impl Iterator<Item = ThreadId> + '_ {
+    /// Threads eligible for work alongside each thread's effective hashrate.
+    fn eligible_threads(&mut self) -> Vec<(ThreadId, HashRate)> {
         self.threads
-            .iter()
-            .filter(|(_, entry)| entry.expected.is_some())
-            .map(|(id, _)| id)
+            .iter_mut()
+            .filter_map(|(id, entry)| {
+                let expected = entry.expected?;
+                let hashrate = entry.hashrate.settled_hashrate().unwrap_or(expected);
+                Some((id, hashrate))
+            })
+            .collect()
     }
 
     /// Build a [`MinerTelemetry`] snapshot from current scheduler state.
@@ -462,7 +466,7 @@ impl Scheduler {
         // TODO: A thread that becomes eligible later is handed the full extranonce
         // range on its first report, overlapping these slices until the next
         // job re-splits.
-        let eligible: Vec<ThreadId> = self.eligible_thread_ids().collect();
+        let mut eligible = self.eligible_threads();
         if eligible.is_empty() {
             debug!(source = %source_name, "No eligible threads yet, job cached for later");
             return;
@@ -475,6 +479,9 @@ impl Scheduler {
             .unwrap_or(eligible_count);
 
         if usable_count < eligible_count {
+            // Assign slices to the fastest threads first so slow threads go idle.
+            eligible.sort_by_key(|&(_, rate)| std::cmp::Reverse(rate));
+
             let idle_count = eligible_count - usable_count;
             warn!(
                 source = %source_name,
@@ -499,18 +506,19 @@ impl Scheduler {
 
         let (assigned_threads, excess_threads) = eligible.split_at(usable_count);
 
-        for (&thread_id, extranonce_range) in assigned_threads.iter().zip(extranonce_slices) {
+        for (&(thread_id, hashrate), extranonce_range) in
+            assigned_threads.iter().zip(extranonce_slices)
+        {
             let starting_extranonce = Some(extranonce_range.start());
-            let entry = self
-                .threads
-                .get_mut(thread_id)
-                .expect("eligible thread present");
+            let Some(entry) = self.threads.get_mut(thread_id) else {
+                error!(
+                    source = %source_name,
+                    thread_id = ?thread_id,
+                    "Eligible thread missing when assigning task"
+                );
+                continue;
+            };
 
-            let hashrate = entry
-                .hashrate
-                .settled_hashrate()
-                .or(entry.expected)
-                .unwrap_or_default();
             let share_target = Self::compute_scheduler_target(hashrate, template.share_target);
 
             // Create share channel for this task
@@ -543,7 +551,7 @@ impl Scheduler {
         }
 
         if matches!(mode, AssignMode::Replace) {
-            for &thread_id in excess_threads {
+            for &(thread_id, _) in excess_threads {
                 let Some(entry) = self.threads.get_mut(thread_id) else {
                     error!(
                         source = %source_name,
@@ -1820,6 +1828,77 @@ mod tests {
             retained_task.unwrap().template.id,
             "job-1",
             "retained task must be the original job"
+        );
+    }
+
+    #[tokio::test]
+    async fn assign_job_idles_slowest_threads_first() {
+        use crate::cpu_miner::CpuHashThread;
+
+        let mut scheduler = Scheduler::new();
+        let mut share_channels = ShareStream::new();
+
+        // Register the slowest thread first so slotmap order does not
+        // accidentally favor the faster threads.
+        let slow_id = scheduler.threads.insert(ThreadEntry {
+            thread: Box::new(CpuHashThread::new("slow".into(), 100, 0)),
+            hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
+            expected: Some(HashRate::from_megahashes(1.0)),
+        });
+        let fast_a = scheduler.threads.insert(ThreadEntry {
+            thread: Box::new(CpuHashThread::new("fast-a".into(), 100, 0)),
+            hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
+            expected: Some(HashRate::from_terahashes(1.0)),
+        });
+        let fast_b = scheduler.threads.insert(ThreadEntry {
+            thread: Box::new(CpuHashThread::new("fast-b".into(), 100, 0)),
+            hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
+            expected: Some(HashRate::from_gigahashes(500.0)),
+        });
+
+        let (command_tx, _command_rx) = mpsc::channel(1);
+        let source_id = scheduler.sources.insert(SourceEntry {
+            name: "test".into(),
+            url: None,
+            command_tx,
+            last_job: None,
+            difficulty_alarm: DebouncedAlarm::new(HIGH_DIFFICULTY_DEBOUNCE),
+        });
+
+        // All three threads start active on a 1-byte full job.
+        scheduler
+            .assign_job_to_threads(
+                AssignMode::Replace,
+                source_id,
+                make_test_job(1),
+                &mut share_channels,
+            )
+            .await;
+
+        // Replacement job fits only two threads; the slowest thread must idle.
+        let small_job = make_test_job_with_range("job-2", two_value_extranonce_range());
+        scheduler
+            .assign_job_to_threads(
+                AssignMode::Replace,
+                source_id,
+                small_job,
+                &mut share_channels,
+            )
+            .await;
+
+        assert!(scheduler.threads[fast_a].thread.status().is_active);
+        assert!(scheduler.threads[fast_b].thread.status().is_active);
+        assert!(!scheduler.threads[slow_id].thread.status().is_active);
+        assert!(
+            scheduler
+                .threads
+                .get_mut(slow_id)
+                .unwrap()
+                .thread
+                .go_idle()
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }
