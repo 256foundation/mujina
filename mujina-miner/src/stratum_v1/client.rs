@@ -1447,13 +1447,16 @@ mod tests {
             .unwrap();
 
         // The client disconnects by exiting with an error and dropping
-        // the transport; the error is non-fatal so the source knows to
-        // reconnect.
+        // the transport so the source reconnects.
         let err = timeout(Duration::from_secs(60), client_task)
             .await
             .expect("client did not disconnect within the guard timeout")
             .unwrap()
             .expect_err("client should disconnect");
-        assert!(!err.is_fatal(), "disconnect must be retryable: {:?}", err);
+        assert!(
+            matches!(err, StratumError::Timeout),
+            "expected Timeout, got {:?}",
+            err
+        );
     }
 }
