@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::connection::{Connection, Transport};
 use super::error::{StratumError, StratumResult};
 use super::messages::{ClientCommand, ClientEvent, JsonRpcMessage, SubmitParams};
+use crate::job_source::Extranonce;
 use crate::tracing::prelude::*;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -331,9 +332,19 @@ impl StratumV1Client {
                     StratumError::InvalidMessage("extranonce1 not a string".to_string())
                 })?;
 
-                let extranonce2_size = arr[2].as_u64().ok_or_else(|| {
+                let raw_size = arr[2].as_u64().ok_or_else(|| {
                     StratumError::InvalidMessage("extranonce2_size not a number".to_string())
-                })? as usize;
+                })?;
+
+                let extranonce2_size = usize::try_from(raw_size)
+                    .ok()
+                    .filter(|&n| (1..=Extranonce::MAX_WIDTH).contains(&n))
+                    .ok_or_else(|| {
+                        StratumError::InvalidMessage(format!(
+                            "extranonce2_size {raw_size} out of range (1--{})",
+                            Extranonce::MAX_WIDTH
+                        ))
+                    })?;
 
                 self.state = Some(ProtocolState {
                     extranonce1: extranonce1.to_string(),
@@ -1412,7 +1423,6 @@ mod tests {
     #[tokio::test]
     async fn test_subscribe_accepts_valid_extranonce2_size() {
         use super::super::connection::MockTransport;
-        use crate::job_source::Extranonce;
         use serde_json::json;
 
         for size in [1, 4, 8, Extranonce::MAX_WIDTH] {
@@ -1438,10 +1448,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic] // known bug: subscribe accepts out-of-range extranonce2_size
     async fn test_subscribe_rejects_out_of_range_extranonce2_size() {
         use super::super::connection::MockTransport;
-        use crate::job_source::Extranonce;
         use serde_json::json;
 
         for size in [0u64, Extranonce::MAX_WIDTH as u64 + 1, 264, u64::MAX] {
