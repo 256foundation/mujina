@@ -900,6 +900,20 @@ mod tests {
         );
     }
 
+    /// Return `(coinbase1_hex, coinbase2_hex)` for a minimal structure-valid
+    /// 1-input/0-output coinbase transaction whose scriptSig spans
+    /// `extranonce_bytes` (extranonce1 + extranonce2).
+    fn minimal_coinbase_hex(extranonce_bytes: u8) -> (String, &'static str) {
+        // version(4) vin_count(1) prevhash(32) index(4) script_len(1) ||
+        // sequence(4) vout_count(1) locktime(4)
+        let coinbase1 = format!(
+            "0200000001{}ffffffff{:02x}",
+            "00".repeat(32),
+            extranonce_bytes,
+        );
+        (coinbase1, "ffffffff0000000000")
+    }
+
     /// Test job_to_template without version rolling support.
     ///
     /// When pool doesn't authorize version rolling, the version_mask should
@@ -907,6 +921,8 @@ mod tests {
     #[test]
     fn test_job_to_template_without_version_rolling() {
         let extranonce1 = hex::decode(STRATUM_EXTRANONCE1).unwrap();
+        let (coinbase1, coinbase2) =
+            minimal_coinbase_hex((extranonce1.len() + STRATUM_EXTRANONCE2_SIZE) as u8);
         let source = source_with_state(
             extranonce1,
             STRATUM_EXTRANONCE2_SIZE,
@@ -917,8 +933,8 @@ mod tests {
         let params = json!([
             "jobid",
             "0000000000000000000000000000000000000000000000000000000000000000",
-            "aa",
-            "bb",
+            coinbase1,
+            coinbase2,
             [],
             "20000000",
             "1d00ffff",
@@ -946,12 +962,13 @@ mod tests {
         let target_version = *block_881423::VERSION;
         let base_version = (target_version.to_consensus() as u32) & !MASK;
         let source = source_with_state(vec![0, 0, 0, 0], 1, Some(256), Some(MASK));
+        let (coinbase1, coinbase2) = minimal_coinbase_hex(5);
 
         let params = json!([
             "jobid",
             "0000000000000000000000000000000000000000000000000000000000000000",
-            "aa",
-            "bb",
+            coinbase1,
+            coinbase2,
             [],
             format!("{base_version:08x}"),
             "1d00ffff",
@@ -986,6 +1003,8 @@ mod tests {
     #[test]
     fn test_job_to_template_default_difficulty() {
         let extranonce1 = hex::decode(STRATUM_EXTRANONCE1).unwrap();
+        let (coinbase1, coinbase2) =
+            minimal_coinbase_hex((extranonce1.len() + STRATUM_EXTRANONCE2_SIZE) as u8);
         let source = source_with_state(
             extranonce1,
             STRATUM_EXTRANONCE2_SIZE,
@@ -996,8 +1015,8 @@ mod tests {
         let params = json!([
             "jobid",
             "0000000000000000000000000000000000000000000000000000000000000000",
-            "aa",
-            "bb",
+            coinbase1,
+            coinbase2,
             [],
             "20000000",
             "1d00ffff",
@@ -1014,6 +1033,39 @@ mod tests {
             share_difficulty_float < 2.0,
             "Default difficulty should be ~1, got {}",
             share_difficulty_float
+        );
+    }
+
+    #[test]
+    #[should_panic] // known bug: job_to_template accepts unparseable coinbase
+    fn test_job_to_template_rejects_unparseable_coinbase() {
+        let extranonce1 = hex::decode(STRATUM_EXTRANONCE1).unwrap();
+        let source = source_with_state(
+            extranonce1,
+            STRATUM_EXTRANONCE2_SIZE,
+            Some(POOL_SHARE_DIFFICULTY_INT),
+            Some(VERSION_MASK),
+        );
+
+        let params = json!([
+            "bad-coinbase",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "aa",
+            "bb",
+            [],
+            "20000000",
+            "1d00ffff",
+            "5a5a5a5a",
+            true
+        ]);
+
+        let job = JobNotification::from_stratum_params(params.as_array().unwrap()).unwrap();
+        let err = source
+            .job_to_template(job)
+            .expect_err("unparseable coinbase must be rejected");
+        assert!(
+            err.to_string().contains("coinbase"),
+            "expected coinbase error, got: {err}"
         );
     }
 
@@ -1624,13 +1676,16 @@ mod tests {
 
     /// Build a minimal mining.notify notification.
     fn job_notification(job_id: &str) -> JsonRpcMessage {
+        // do_configure_and_subscribe sends extranonce1 "aabb" (2 bytes)
+        // and extranonce2_size 4 (6 bytes total).
+        let (coinbase1, coinbase2) = minimal_coinbase_hex(6);
         JsonRpcMessage::notification(
             "mining.notify",
             json!([
                 job_id,
                 "0000000000000000000000000000000000000000000000000000000000000000",
-                "aa",
-                "bb",
+                coinbase1,
+                coinbase2,
                 [],
                 "20000000",
                 "1d00ffff",
@@ -1979,6 +2034,53 @@ mod tests {
         time::timeout(Duration::from_secs(5), do_handshake(&mut handle2))
             .await
             .expect("source must reconnect after an out-of-range extranonce2_size");
+
+        shutdown.cancel();
+        source_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[should_panic] // known bug: unparseable coinbase job reaches scheduler
+    async fn unparseable_coinbase_job_is_dropped() {
+        let (source, mut event_rx, command_tx, mock_tx, shutdown) = source_with_mock_transports();
+
+        let (transport, mut handle) = MockTransport::pair();
+        mock_tx.send(transport).await.unwrap();
+
+        let source_handle = tokio::spawn(source.run());
+
+        command_tx
+            .send(SourceCommand::UpdateHashRate(HashRate::from_gigahashes(
+                500.0,
+            )))
+            .await
+            .unwrap();
+
+        do_handshake(&mut handle).await;
+
+        // Send a job whose coinbase hex-decodes but does not deserialize,
+        // followed by a valid job. Only the valid job may reach the scheduler.
+        handle.send(JsonRpcMessage::notification(
+            "mining.notify",
+            json!([
+                "bad-job",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "aa",
+                "bb",
+                [],
+                "20000000",
+                "1d00ffff",
+                "5a5a5a5a",
+                true
+            ]),
+        ));
+        handle.send(job_notification("good-job"));
+
+        let event = event_rx.recv().await.unwrap();
+        assert!(
+            matches!(event, SourceEvent::ReplaceJob(ref t) if t.id == "good-job"),
+            "expected bad-job to be dropped and good-job forwarded, got {event:?}",
+        );
 
         shutdown.cancel();
         source_handle.await.unwrap().unwrap();
