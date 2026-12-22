@@ -325,7 +325,15 @@ impl StratumV1Source {
                 debug!(job_id = %job.job_id, clean_jobs = job.clean_jobs, "Received job from pool");
 
                 let clean_jobs = job.clean_jobs;
-                let template = self.job_to_template(job)?;
+                let template = match self.job_to_template(job) {
+                    Ok(template) => template,
+                    Err(e) => {
+                        if clean_jobs {
+                            self.event_tx.send(SourceEvent::ClearJobs).await?;
+                        }
+                        return Err(e);
+                    }
+                };
                 let event = if clean_jobs {
                     SourceEvent::ReplaceJob(template)
                 } else {
@@ -2064,12 +2072,12 @@ mod tests {
 
         do_handshake(&mut handle).await;
 
-        // Send a job whose coinbase hex-decodes but does not deserialize,
-        // followed by a valid job. Only the valid job may reach the scheduler.
+        // A bad job with clean_jobs = true must still invalidate stale work
+        // via ClearJobs, then drop the bad job without forwarding it.
         handle.send(JsonRpcMessage::notification(
             "mining.notify",
             json!([
-                "bad-job",
+                "bad-clean-job",
                 "0000000000000000000000000000000000000000000000000000000000000000",
                 "aa",
                 "bb",
@@ -2080,12 +2088,33 @@ mod tests {
                 true
             ]),
         ));
+        // A bad job with clean_jobs = false must be dropped without clearing.
+        handle.send(JsonRpcMessage::notification(
+            "mining.notify",
+            json!([
+                "bad-update-job",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "aa",
+                "bb",
+                [],
+                "20000000",
+                "1d00ffff",
+                "5a5a5a5a",
+                false
+            ]),
+        ));
         handle.send(job_notification("good-job"));
 
-        let event = event_rx.recv().await.unwrap();
+        let first = event_rx.recv().await.unwrap();
         assert!(
-            matches!(event, SourceEvent::ReplaceJob(ref t) if t.id == "good-job"),
-            "expected bad-job to be dropped and good-job forwarded, got {event:?}",
+            matches!(first, SourceEvent::ClearJobs),
+            "expected ClearJobs for failed clean_jobs notify, got {first:?}",
+        );
+
+        let second = event_rx.recv().await.unwrap();
+        assert!(
+            matches!(second, SourceEvent::ReplaceJob(ref t) if t.id == "good-job"),
+            "expected bad jobs to be dropped and good-job forwarded, got {second:?}",
         );
 
         shutdown.cancel();
