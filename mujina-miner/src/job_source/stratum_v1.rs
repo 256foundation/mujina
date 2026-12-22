@@ -243,6 +243,20 @@ impl StratumV1Source {
         let share_difficulty = state.share_difficulty.unwrap_or(Difficulty::from(1));
         let share_target = share_difficulty.to_target();
 
+        let merkle_root_template = MerkleRootTemplate {
+            coinbase_prefix: job.coinbase1,
+            extranonce_prefix: state.extranonce1.clone(),
+            extranonce_range,
+            coinbase_suffix: job.coinbase2,
+            merkle_branches: job.merkle_branches,
+        };
+
+        // Probe merkle root computation so a job with an unparseable coinbase
+        // is dropped here instead of stalling hash threads.
+        merkle_root_template
+            .compute_merkle_root(&extranonce_range.start())
+            .map_err(|e| anyhow::anyhow!("job coinbase does not parse: {e}"))?;
+
         Ok(JobTemplate {
             id: job.job_id,
             prev_blockhash: job.prev_hash,
@@ -250,13 +264,7 @@ impl StratumV1Source {
             bits: job.nbits,
             share_target,
             time: job.ntime,
-            merkle_root: MerkleRootKind::Computed(MerkleRootTemplate {
-                coinbase_prefix: job.coinbase1,
-                extranonce_prefix: state.extranonce1.clone(),
-                extranonce_range,
-                coinbase_suffix: job.coinbase2,
-                merkle_branches: job.merkle_branches,
-            }),
+            merkle_root: MerkleRootKind::Computed(merkle_root_template),
         })
     }
 
@@ -1037,7 +1045,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic] // known bug: job_to_template accepts unparseable coinbase
     fn test_job_to_template_rejects_unparseable_coinbase() {
         let extranonce1 = hex::decode(STRATUM_EXTRANONCE1).unwrap();
         let source = source_with_state(
@@ -2040,7 +2047,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[should_panic] // known bug: unparseable coinbase job reaches scheduler
     async fn unparseable_coinbase_job_is_dropped() {
         let (source, mut event_rx, command_tx, mock_tx, shutdown) = source_with_mock_transports();
 
