@@ -5,11 +5,12 @@
 
 use futures::SinkExt;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 use tokio::time;
-use tokio_serial::SerialStream;
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, FramedWrite};
 
@@ -25,22 +26,25 @@ pub struct ControlChannel {
 }
 
 struct ControlChannelInner {
-    writer: FramedWrite<tokio::io::WriteHalf<SerialStream>, ControlCodec>,
-    reader: FramedRead<tokio::io::ReadHalf<SerialStream>, ControlCodec>,
+    writer: FramedWrite<Pin<Box<dyn AsyncWrite + Send>>, ControlCodec>,
+    reader: FramedRead<Pin<Box<dyn AsyncRead + Send>>, ControlCodec>,
     next_id: u8,
 }
 
 impl ControlChannel {
-    /// Create a new control channel from a serial stream.
+    /// Create a new control channel over an async byte stream.
     ///
     /// The `format` parameter selects the response framing and error
     /// signaling variant. See [`ResponseFormat`] for details.
-    pub fn new(stream: SerialStream, format: ResponseFormat) -> Self {
+    pub fn new<S>(stream: S, format: ResponseFormat) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
         let (reader, writer) = tokio::io::split(stream);
         Self {
             inner: Arc::new(Mutex::new(ControlChannelInner {
-                writer: FramedWrite::new(writer, ControlCodec::new(format)),
-                reader: FramedRead::new(reader, ControlCodec::new(format)),
+                writer: FramedWrite::new(Box::pin(writer), ControlCodec::new(format)),
+                reader: FramedRead::new(Box::pin(reader), ControlCodec::new(format)),
                 next_id: 0,
             })),
         }
