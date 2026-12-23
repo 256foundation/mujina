@@ -1528,4 +1528,62 @@ mod tests {
             err
         );
     }
+
+    /// Asserts that the next message from the client answers a ping.
+    async fn expect_pong(handle: &mut MockTransportHandle, ping_id: u64) {
+        let reply = timeout(Duration::from_secs(5), handle.recv())
+            .await
+            .expect("client did not answer the ping");
+        match reply {
+            JsonRpcMessage::Response { id, result, error } => {
+                assert_eq!(id, ping_id);
+                assert_eq!(result, Some(serde_json::json!("pong")));
+                assert_eq!(error, None);
+            }
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[should_panic] // known bug: server pings are never answered
+    async fn test_ping_answered_between_requests() {
+        use serde_json::json;
+
+        let (client, _event_rx) = test_client();
+        let (transport, mut handle) = MockTransport::pair();
+        tokio::spawn(async move { client.run_with_transport(transport).await });
+        answer_handshake(&mut handle).await;
+
+        handle.send(JsonRpcMessage::request(42, "mining.ping", json!([])));
+        expect_pong(&mut handle, 42).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[should_panic] // known bug: server pings are never answered
+    async fn test_ping_answered_while_awaiting_response() {
+        use serde_json::json;
+
+        let (mut client, _event_rx) = test_client();
+        let (mut transport, mut handle) = MockTransport::pair();
+        let subscribe_task =
+            tokio::spawn(async move { client.subscribe(&mut transport, None).await });
+
+        // Reuse the pending request's ID, since each side numbers its
+        // own requests and the two can collide.
+        let subscribe_id = handle.recv().await.id().unwrap();
+        handle.send(JsonRpcMessage::request(
+            subscribe_id,
+            "mining.ping",
+            json!([]),
+        ));
+        expect_pong(&mut handle, subscribe_id).await;
+
+        // The client must still be waiting for its own response.
+        handle.send(JsonRpcMessage::Response {
+            id: subscribe_id,
+            result: Some(json!([[], "aabbccdd", 4])),
+            error: None,
+        });
+        subscribe_task.await.unwrap().unwrap();
+    }
 }
