@@ -27,8 +27,11 @@ use super::layers::Entry;
 
 /// Parses a YAML configuration document into entries.
 pub fn read(text: &str) -> Result<Vec<Entry>> {
-    let document: Value =
-        serde_yaml_ng::from_str(text).context("failed to parse the configuration document")?;
+    let options = serde_saphyr::options! {
+        strict_booleans: true,
+    };
+    let document: Value = serde_saphyr::from_str_with_options(text, options)
+        .context("failed to parse the configuration document")?;
 
     match document {
         Value::Null => Ok(Vec::new()),
@@ -42,7 +45,7 @@ pub fn read(text: &str) -> Result<Vec<Entry>> {
 
 /// Serializes entries into a YAML configuration document.
 pub fn write(entries: &[Entry]) -> Result<String> {
-    serde_yaml_ng::to_string(&nest(entries)).context("failed to write the configuration document")
+    serde_saphyr::to_string(&nest(entries)).context("failed to write the configuration document")
 }
 
 /// Nests entries back into one document.
@@ -163,6 +166,14 @@ boards:
 
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].value(), &Value::Null);
+    }
+
+    #[test]
+    fn yaml_1_1_boolean_words_remain_strings() {
+        let entries = read("boards:\n  x:\n    mode: off\n").expect("a valid document");
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].value(), &json!("off"));
     }
 
     #[test]
