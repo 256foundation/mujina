@@ -44,8 +44,11 @@ pub fn read() -> Vec<Entry> {
 /// YAML's scalar rules parse `40` as a number, `true` as a boolean,
 /// `null` as null, and anything else as a string without requiring
 /// quotes.
-fn scalar(text: &str) -> Result<Value, serde_yaml_ng::Error> {
-    serde_yaml_ng::from_str(text)
+fn scalar(text: &str) -> Result<Value, serde_saphyr::Error> {
+    let options = serde_saphyr::options! {
+        strict_booleans: true,
+    };
+    serde_saphyr::from_str_with_options(text, options)
 }
 
 #[cfg(test)]
@@ -60,6 +63,7 @@ mod tests {
         assert_eq!(scalar("1.15").unwrap(), json!(1.15));
         assert_eq!(scalar("true").unwrap(), json!(true));
         assert_eq!(scalar("null").unwrap(), json!(null));
+        assert_eq!(scalar("off").unwrap(), json!("off"));
         assert_eq!(
             scalar("stratum+tcp://pool:3333").unwrap(),
             json!("stratum+tcp://pool:3333")
