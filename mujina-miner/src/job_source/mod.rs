@@ -57,8 +57,10 @@ pub mod forced_rate;
 pub(crate) mod job;
 mod merkle;
 mod messages;
+pub mod stratum_local;
 pub mod stratum_v1;
 pub mod test_blocks;
+pub mod upstream;
 mod version;
 
 // Re-export types from submodules
